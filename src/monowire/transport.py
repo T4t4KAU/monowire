@@ -515,7 +515,12 @@ class _StageService:
             remaining = []
             selected = False
             for item in received.message["items"]:
-                if item["compatibility"] == compatibility and len(items) < self.batch_size:
+                accepts = getattr(self.stage, "accepts_batch", None)
+                if (
+                    item["compatibility"] == compatibility
+                    and len(items) < self.batch_size
+                    and (not items or accepts is None or accepts(items, item))
+                ):
                     items.append(item)
                     selected = True
                 else:

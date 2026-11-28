@@ -3,6 +3,10 @@
 A submission returns one completion future per request. Physical batch membership
 never determines a request's lifetime. Encoding/decoding are asynchronous and
 bounded by active residency; model-specific stream ownership stays in the adapter.
+Request and stage adapters may optionally implement accepts_batch(items, candidate)
+to cap a batch by model workload. The scheduler passes PreparedSteps; the stage
+actor passes exported items. The first item is always accepted for forward progress.
+The predicate must be pure and must not allocate device tensors.
 """
 
 import asyncio

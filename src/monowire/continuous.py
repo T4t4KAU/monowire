@@ -84,6 +84,7 @@ class PreparedStep:
     compatibility: Any
     payload: Any
     memory_lease: Any = field(default=None, repr=False)
+    prefix_batch: Any = field(default=None, repr=False)
 
 
 @dataclass
@@ -246,10 +247,14 @@ class ContinuousScheduler:
                 for bucket in self.ingress.values()
                 if bucket
             )
-        queued = sum(len(bucket) for bucket in self.ready.values())
-        return queued + self.config.microbatch_size <= (
-            self.config.prefix_buffer_batches * self.config.microbatch_size
-        )
+        # Keep a batch's credit until its last queued member leaves ready.
+        # A workload ceiling can produce batches much smaller than the count cap.
+        queued_batches = {
+            id(p.prefix_batch) if p.prefix_batch is not None else id(p)
+            for bucket in self.ready.values()
+            for _, p in bucket
+        }
+        return len(queued_batches) < self.config.prefix_buffer_batches
 
     def _prepare_batch(self):
         """Run one ingress batch, then let dispatched work advance before the next."""
@@ -285,7 +290,9 @@ class ContinuousScheduler:
                 if [(prepared.request_id, prepared.step) for prepared in outputs] != expected:
                     raise RuntimeError("Ingress batch changed request identities or order")
                 self._event("prefix_dispatched", requests=expected)
+                prefix_batch = object()
                 for (request, _), prepared in zip(members, outputs, strict=True):
+                    prepared.prefix_batch = prefix_batch
                     prepared.memory_lease = getattr(request, "memory_lease", None)
                     if getattr(request, "memory_lease", None) is not None:
                         request.memory_lease.update(prepared.payload)
@@ -305,7 +312,16 @@ class ContinuousScheduler:
         """Take a FIFO batch, releasing canceled requests without consuming a slot."""
         members = []
         while bucket and len(members) < self.config.microbatch_size:
-            request, prepared = bucket.popleft()
+            request, prepared = bucket[0]
+            accepts = getattr(self.adapter, "accepts_batch", None)
+            if (
+                not request.future.cancelled()
+                and members
+                and accepts is not None
+                and not accepts([p for _, p in members], prepared)
+            ):
+                break
+            bucket.popleft()
             if request.future.cancelled():
                 self._release(request)
             else:

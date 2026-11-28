@@ -1,0 +1,108 @@
+{
+  "coefficients_ms": {
+    "intercept": -6.195768979441078,
+    "per_1k_tokens": 37.70587153986329,
+    "per_1k_squared": 1.2822209425780784
+  },
+  "calibration": "existing equal-tokens v2 real H3 blocks13:20, 7-layer median times; fits total tokens and sum squared independent request lengths; predictor not measured FLOPs",
+  "relative_error_max": 0.040940364204915314,
+  "relative_error_mean": 0.013167076475494942,
+  "samples": [
+    {
+      "sum_l": 8192,
+      "sum_l_squared": 67108864,
+      "measured_ms": 375.77471923828125,
+      "predicted_ms": 377.51334366446224
+    },
+    {
+      "sum_l": 8192,
+      "sum_l_squared": 33554432,
+      "measured_ms": 335.1838836669922,
+      "predicted_ms": 336.48227350196373
+    },
+    {
+      "sum_l": 8192,
+      "sum_l_squared": 16777216,
+      "measured_ms": 315.20106506347656,
+      "predicted_ms": 315.9667384207145
+    },
+    {
+      "sum_l": 8192,
+      "sum_l_squared": 8388608,
+      "measured_ms": 305.05523681640625,
+      "predicted_ms": 305.70897088008985
+    },
+    {
+      "sum_l": 32768,
+      "sum_l_squared": 1073741824,
+      "measured_ms": 2515.64794921875,
+      "predicted_ms": 2513.3863654961365
+    },
+    {
+      "sum_l": 32768,
+      "sum_l_squared": 536870912,
+      "measured_ms": 1858.46630859375,
+      "predicted_ms": 1856.8892428961603
+    },
+    {
+      "sum_l": 32768,
+      "sum_l_squared": 268435456,
+      "measured_ms": 1532.3831787109375,
+      "predicted_ms": 1528.6406815961723
+    },
+    {
+      "sum_l": 32768,
+      "sum_l_squared": 134217728,
+      "measured_ms": 1371.9409790039062,
+      "predicted_ms": 1364.5164009461782
+    },
+    {
+      "sum_l": 4096,
+      "sum_l_squared": 16777216,
+      "measured_ms": 170.6229705810547,
+      "predicted_ms": 165.14325226126132
+    },
+    {
+      "sum_l": 4096,
+      "sum_l_squared": 8388608,
+      "measured_ms": 160.2867202758789,
+      "predicted_ms": 154.8854847206367
+    },
+    {
+      "sum_l": 4096,
+      "sum_l_squared": 4194304,
+      "measured_ms": 155.57088470458984,
+      "predicted_ms": 149.75660095032438
+    },
+    {
+      "sum_l": 4096,
+      "sum_l_squared": 2097152,
+      "measured_ms": 153.47550201416016,
+      "predicted_ms": 147.19215906516823
+    },
+    {
+      "sum_l": 16384,
+      "sum_l_squared": 268435456,
+      "measured_ms": 912.5112609863281,
+      "predicted_ms": 925.3467369583597
+    },
+    {
+      "sum_l": 16384,
+      "sum_l_squared": 134217728,
+      "measured_ms": 752.3998718261719,
+      "predicted_ms": 761.2224563083656
+    },
+    {
+      "sum_l": 16384,
+      "sum_l_squared": 67108864,
+      "measured_ms": 671.87451171875,
+      "predicted_ms": 679.1603159833686
+    },
+    {
+      "sum_l": 16384,
+      "sum_l_squared": 33554432,
+      "measured_ms": 633.5452270507812,
+      "predicted_ms": 638.1292458208701
+    }
+  ]
+}
