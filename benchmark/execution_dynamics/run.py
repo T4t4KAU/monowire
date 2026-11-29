@@ -17,7 +17,10 @@ from runtime_support import source_environment, stop_process_group, termination_
 from workload_policy import WorkloadPolicy
 
 
-def cases_for(suite):
+def cases_for(suite, *, residency=None):
+    if residency and suite != "residency":
+        raise ValueError("Workload overrides require --suite residency")
+
     def case(name, mode="alternating", target=0, n=192, steps=8, **extra):
         return dict(
             id=name,
@@ -41,8 +44,27 @@ def cases_for(suite):
 
     if suite == "residency":
         # Explicit diagnostic only; never part of the timing/validation campaigns.
-        c = case("residency", steps=4, residency_probe=True)
-        c.update(lengths=[1024, 32768], diagnostic=True)
+        c = case("residency", mode="uniform", n=64, steps=4, residency_probe=True)
+        c.update(lengths=[16384], diagnostic=True)
+        c.update(residency or {})
+        if any(c[key] < 1 for key in ("requests", "steps", "active", "bs")):
+            raise ValueError("Requests, steps, active and batch size must be positive")
+        if not c["lengths"] or any(length < 1 for length in c["lengths"]):
+            raise ValueError("Sequence lengths must be positive")
+        if len(set(c["lengths"])) != len(c["lengths"]):
+            raise ValueError("Sequence lengths must be distinct to keep request IDs unique")
+        if c["mode"] not in {"uniform", "alternating", "grouped"}:
+            raise ValueError("Unsupported request order")
+        if c["mode"] == "uniform" and len(c["lengths"]) != 1:
+            raise ValueError("Uniform mode requires one length; use alternating or grouped")
+        if c["requests"] % len(c["lengths"]):
+            raise ValueError("Requests must be divisible by the number of lengths")
+        if c["bs"] > c["active"]:
+            raise ValueError("Batch size must not exceed active requests")
+        if not math.isfinite(c["target_ms"]) or c["target_ms"] < 0:
+            raise ValueError("Target milliseconds must be finite and nonnegative")
+        if c["bs"] > 1 and c["target_ms"] == 0:
+            raise ValueError("Batch size > 1 requires --target-ms > 0 for workload-aware batching")
         return [c]
 
     if suite == "smoke":
@@ -120,13 +142,33 @@ def main():
         default="smoke",
     )
     parser.add_argument("--timeout", type=int, default=2400)
+    workload = parser.add_argument_group("residency workload overrides (other suites unchanged)")
+    workload.add_argument("--requests", type=int, help="Default: 64")
+    workload.add_argument("--lengths", type=int, nargs="+", help="Sequence lengths; default: 16384")
+    workload.add_argument(
+        "--mode",
+        choices=["uniform", "alternating", "grouped"],
+        help="Default: uniform; grouped runs longest lengths first",
+    )
+    workload.add_argument("--steps", type=int, help="Default: 4")
+    workload.add_argument("--active", type=int, help="Default: 32")
+    workload.add_argument("--batch-size", dest="bs", type=int, help="Batch cap; default: 1")
+    workload.add_argument("--target-ms", type=float, help="Batch work budget; default: 0 (BS1)")
     args = parser.parse_args()
+    overrides = {
+        key: getattr(args, key)
+        for key in ("requests", "lengths", "mode", "steps", "active", "bs", "target_ms")
+        if getattr(args, key) is not None
+    }
+    try:
+        cases = cases_for(args.suite, residency=overrides)
+    except ValueError as error:
+        parser.error(str(error))
     if not (args.weights / "model.safetensors.index.json").is_file():
         parser.error("--weights must contain model.safetensors.index.json")
     root = Path(__file__).resolve().parent
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    cases = cases_for(args.suite)
     (output / "queue.json").write_text(json.dumps(cases, indent=2))
     sources = [
         *root.glob("*.py"),

@@ -137,6 +137,37 @@ if __name__ == "__main__":
 
 
 class ExperimentConfiguration(unittest.TestCase):
+    def test_residency_workload_overrides_and_validation(self):
+        from run import cases_for
+
+        overrides = dict(
+            requests=96,
+            lengths=[1024, 32768],
+            mode="alternating",
+            steps=6,
+            active=16,
+            bs=4,
+            target_ms=200,
+        )
+        configured = cases_for("residency", residency=overrides)[0]
+        self.assertTrue(all(configured[k] == v for k, v in overrides.items()))
+        self.assertTrue(configured["diagnostic"] and configured["residency_probe"])
+        self.assertEqual(cases_for("residency")[0]["lengths"], [16384])
+        for invalid in (
+            dict(requests=0),
+            dict(lengths=[0]),
+            dict(mode="alternating", lengths=[1, 1]),
+            dict(lengths=[1024, 32768]),
+            dict(mode="alternating", lengths=[1024, 32768], requests=65),
+            dict(bs=33, target_ms=200),
+            dict(bs=2),
+            dict(target_ms=float("nan")),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                cases_for("residency", residency=invalid)
+        with self.assertRaisesRegex(ValueError, "require --suite residency"):
+            cases_for("campaign", residency=overrides)
+
     def test_cancelled_comparisons_are_not_in_default_suites(self):
         from run import cases_for
 
