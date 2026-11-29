@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import torch
 
+from ...async_utils import await_completion
 from ...channels import ready_event, record_stream
 from ...continuous import PreparedStep
 from ...memory import storage_bytes
@@ -283,9 +284,20 @@ class H3RequestAdapter:
             raise _StateAdmissionPending(context, size)
         state.extra["monowire_backing_bytes"] = backing_bytes
         state.extra["monowire_context_bytes"] = context_bytes
+        # Eviction may need the entire pinned budget to make GPU capacity.
+        # Never hold upload staging while waiting for that eviction.
         reservation = manager.reserve_output(size, request_id=key)
         if reservation is None:
             raise _StateAdmissionPending(context, size)
+        staging_bytes = size if manager.device.type == "cpu" else 17 * (video_rows + audio_rows)
+        try:
+            staging = manager.reserve_staging(staging_bytes, request_id=key)
+            if staging is None:
+                raise _StateAdmissionPending(context, size)
+        except BaseException:
+            manager.discard_output(reservation)
+            raise
+        state.extra["monowire_initial_staging"] = staging
         state.extra["monowire_initial_reservation"] = reservation
 
     async def _register_managed(self, state, task):
@@ -321,10 +333,8 @@ class H3RequestAdapter:
             mapping = torch.empty(mask.shape[0], dtype=torch.int64)
             mapping[indices] = torch.arange(indices.numel())
             mapping[anchors] = -torch.arange(1, anchors.numel() + 1)
-            static[name] = dict(indices=indices.to(self.pipeline.device),
-                                anchor_indices=anchors.to(self.pipeline.device),
-                                row_map=mapping.to(self.pipeline.device),
-                                mask=mask.to(self.pipeline.device), anchor=anchor, locked=locked)
+            static[name] = dict(indices=indices, anchor_indices=anchors, row_map=mapping,
+                                mask=mask, anchor=anchor, locked=locked)
         manager = self.state_link.manager
         latent_bytes = storage_bytes({"video": state.latents, "audio": state.extra[native._STEP_AUDIO_ROWS]})
         static_bytes = storage_bytes(static)
@@ -332,14 +342,16 @@ class H3RequestAdapter:
             raise ValueError("State GPU budget must fit update inputs, static state and output together")
         if max(latent_bytes, static_bytes) > min(manager.limits["host"], manager.pinned_limit):
             raise ValueError("Host and pinned budgets must each fit one request dependency set")
-        event = torch.cuda.Event() if state.latents.is_cuda else None
-        if event is not None:
-            event.record()
         values = {DataHandle(key, "latents"): {
             "video": state.latents, "audio": state.extra[native._STEP_AUDIO_ROWS]},
             DataHandle(key, "static"): static}
         reservation = state.extra["monowire_initial_reservation"]
-        manager.register_many(values, ready=event, reservation=reservation)
+        staging = state.extra["monowire_initial_staging"]
+        # CodecWorker has already completed the source tensors. Capturing the
+        # scheduler's current stream here would add an unrelated DiT dependency.
+        future = manager.register_initial_async(values, reservation=reservation, staging=staging)
+        await await_completion(asyncio.wrap_future(future))
+        state.extra.pop("monowire_initial_staging")
         state.extra.pop("monowire_initial_reservation")
         state.extra["monowire_locked_audio"] = branch.locked_audio_rows is not None
         self._unbind_managed(state)
@@ -561,6 +573,9 @@ class H3RequestAdapter:
         from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
 
         if self.state_link is not None:
+            staging = state.extra.pop("monowire_initial_staging", None)
+            if staging is not None:
+                self.state_link.manager.release_staging(staging)
             initial = state.extra.pop("monowire_initial_reservation", None)
             if initial is not None:
                 self.state_link.manager.discard_output(initial, ready=ready_event(self.pipeline.device))

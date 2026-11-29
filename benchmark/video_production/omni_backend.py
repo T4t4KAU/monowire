@@ -140,7 +140,9 @@ def run(rows, options, observer):
                         completed=len(completed),
                     )
                     observer.storage(
-                        "native_request_states", states=worker.model_runner.state_cache
+                        "native_request_states", states=worker.model_runner.state_cache,
+                        scheduler=scheduler, weights=list(pipeline.parameters()),
+                        buffers=list(pipeline.buffers()),
                     )
                 del result
             torch.cuda.synchronize()

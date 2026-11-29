@@ -51,10 +51,9 @@ def pack_block_kwargs(arguments):
         # Native single-request metadata contains [0, used, padded].
         # Build only nonempty document boundaries using host lengths; a repeated
         # interior boundary is not accepted by every varlen attention backend.
-        bounds = [token_offset]
-        if args["max_seqlen"] < args["packed_total"]:
-            bounds.append(token_offset + args["max_seqlen"])
-        cumulative.append(args["cu_seqlens"].new_tensor(bounds))
+        count = 2 if args["max_seqlen"] < args["packed_total"] else 1
+        cumulative.append(args["cu_seqlens"][:count] + token_offset)
+        last_offset = token_offset
         combined.append(args["combined_indices"] + timestep_offset * 3)
         token_offset += args["packed_total"]
         timestep_offset += args["t_emb"].shape[0]
@@ -69,7 +68,7 @@ def pack_block_kwargs(arguments):
         "cu_seqlens": torch.cat(
             [
                 *cumulative,
-                arguments[0]["cu_seqlens"].new_tensor([token_offset]),
+                arguments[-1]["cu_seqlens"][-1:] + last_offset,
             ]
         ),
         "max_seqlen": max(

@@ -29,13 +29,15 @@ def _reference(rows, velocity, static, schedule):
     state = rows.index_select(0, indices)
     prediction = velocity.float().index_select(0, indices)
     timestep, current, following = schedule
-    cond_t = torch.tensor(timestep, dtype=torch.float32, device=rows.device).to(rows.dtype)
+    # full launches device fill; tensor/new_tensor would upload CPU data and wait.
+    cond_t = torch.full((), timestep, dtype=torch.float32, device=rows.device).to(rows.dtype)
     x0 = state + (1 - cond_t) * prediction
     if current == 0:
         updated = state
     else:
         dtype = torch.float32 if rows.dtype in (torch.float16, torch.bfloat16) else rows.dtype
-        ratio = rows.new_tensor(following, dtype=dtype) / rows.new_tensor(current, dtype=dtype)
+        ratio = (torch.full((), following, dtype=dtype, device=rows.device)
+                 / torch.full((), current, dtype=dtype, device=rows.device))
         updated = (ratio * state.to(dtype) + (1 - ratio) * x0.to(dtype)).to(rows.dtype)
     output = rows.clone()
     locked = static.get("locked")
@@ -43,11 +45,9 @@ def _reference(rows, velocity, static, schedule):
     if static.get("anchor") is not None:
         output.index_copy_(0, static["anchor_indices"], static["anchor"])
     # Keep checks on the selected rows and pre-lock Euler result, as upstream does.
-    checks = torch.stack(
-        [~torch.isfinite(tensor).all() for tensor in (state, prediction, x0, updated)]
-    )
-    bits = torch.tensor([1, 2, 4, 8], dtype=torch.int32, device=rows.device)
-    return output, (checks.to(torch.int32) * bits).sum(dtype=torch.int32)
+    checks = [(~torch.isfinite(tensor).all()).to(torch.int32)
+              for tensor in (state, prediction, x0, updated)]
+    return output, checks[0] | (checks[1] << 1) | (checks[2] << 2) | (checks[3] << 3)
 
 
 def update_latents(latents, predictions, static, schedule, *, kernel="reference"):

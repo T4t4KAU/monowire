@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+import torch  # Initialize before patch.dict restores sys.modules.
+
 from benchmark.video_production.instrumentation import instrument
 
 
@@ -38,9 +40,13 @@ def fixture():
         _validate_unit_timestep=passthrough,
     )
     module(base, scheduling_minimax_h3_euler_ancestral=solver)
-    transformer = owner("Transformer", "finish_transformer_forward")
+    transformer = owner("Transformer", "finish_transformer_forward prepare_transformer_forward _embed")
     module(base + ".minimax_h3_transformer", MiniMaxH3DiTModel=transformer)
-    adapter = owner("Adapter", "prepare_batch _commit")
+    adapter = owner("Adapter", "prepare_batch _commit _ready_time_inputs")
+    module(base + ".denoise_loop", MiniMaxH3DenoiseBranch=owner("Branch", "forward_kwargs"))
+    module("monowire.models.h3.input_preparation", InputPreparation=owner("Inputs", "ready"))
+    module("monowire.models.h3.tail", update_latents=passthrough, check_status=passthrough)
+    module("monowire.residency", RequestDataManager=owner("Manager", "_copy _upload_initial register_initial_async"))
     module(
         "monowire.models.h3.adapter",
         H3RequestAdapter=adapter,
@@ -58,6 +64,23 @@ def fixture():
 
 
 class CommitInstrumentation(unittest.TestCase):
+    def test_only_stage_execution_counts_toward_dit_capture_window(self):
+        modules, adapter, _, _ = fixture()
+        spans = []
+
+        @contextmanager
+        def span(label, **metadata):
+            spans.append((label, metadata["category"]))
+            yield
+
+        observer = SimpleNamespace(diagnostic=False, nvtx=False, span=span)
+        stage = modules["monowire.models.h3.adapter"].H3StageAdapter
+        with patch.dict(sys.modules, modules), patch("torch.cuda.is_available", return_value=False):
+            with instrument(observer, monowire=True):
+                adapter().prepare_batch([SimpleNamespace(request_id="r", step=0)])
+                stage().compute(None)
+        self.assertEqual(spans, [("Adapter/prepare_batch", "prepare"), ("Stage/compute", "dit")])
+
     def test_capture_gating_preserves_arguments_returns_and_restores_methods(self):
         for diagnostic, nvtx, active in (
             (False, False, False),
@@ -88,7 +111,8 @@ class CommitInstrumentation(unittest.TestCase):
                     yield
 
                 observer = SimpleNamespace(
-                    diagnostic=diagnostic, nvtx=nvtx, capture_active=active, span=span
+                    diagnostic=diagnostic, nvtx=nvtx, capture_active=active, span=span,
+                    memory=lambda *a, **k: None, interval=10,
                 )
                 token = object()
                 with patch.dict(sys.modules, modules):
@@ -131,7 +155,8 @@ class CommitInstrumentation(unittest.TestCase):
             finally:
                 events.append(("exit", label))
 
-        observer = SimpleNamespace(diagnostic=True, nvtx=True, capture_active=True, span=span)
+        observer = SimpleNamespace(diagnostic=True, nvtx=True, capture_active=True, span=span,
+                                   memory=lambda *a, **k: None, interval=10)
         with patch.dict(sys.modules, modules):
             with self.assertRaises(ValueError) as caught:
                 with instrument(observer, monowire=True):

@@ -24,9 +24,10 @@ def _branch(
     pid,
     N: tl.constexpr,
     WIDTH: tl.constexpr,
-    T: tl.constexpr,
-    CURRENT: tl.constexpr,
-    NEXT: tl.constexpr,
+    T,
+    CURRENT,
+    NEXT,
+    ZERO,
     SHIFT: tl.constexpr,
     HAS_ANCHOR: tl.constexpr,
     HAS_LOCK: tl.constexpr,
@@ -42,13 +43,13 @@ def _branch(
     original = tl.load(X + offsets, valid, other=0)
     velocity = tl.load(V + offsets, selected, other=0).to(tl.float32)
     # Explicit casts reproduce eager's timestep rounding before promotion.
-    cond_t = tl.full((), T, tl.float32).to(dtype)
+    cond_t = T.to(tl.float32).to(dtype)
     sigma_t = (1.0 - cond_t.to(tl.float32)).to(dtype)
     x0 = original.to(tl.float32) + sigma_t.to(tl.float32) * velocity
-    if CURRENT == 0:
+    if ZERO:
         updated = original
     else:
-        ratio = tl.div_rn(tl.full((), NEXT, tl.float32), tl.full((), CURRENT, tl.float32))
+        ratio = tl.div_rn(NEXT.to(tl.float32), CURRENT.to(tl.float32))
         updated = (ratio * original.to(tl.float32) + (1.0 - ratio) * x0).to(dtype)
     flags = tl.where(selected & ~_finite(original.to(tl.float32)), 1, 0)
     flags |= tl.where(selected & ~_finite(velocity), 2, 0)
@@ -67,7 +68,7 @@ def _branch(
     tl.store(OUT + offsets, result, valid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["VT", "VC", "VS", "AT", "AC", "AS", "VZERO", "AZERO"])
 def _update(
     VX,
     VV,
@@ -86,12 +87,14 @@ def _update(
     VW: tl.constexpr,
     AN: tl.constexpr,
     AW: tl.constexpr,
-    VT: tl.constexpr,
-    VC: tl.constexpr,
-    VS: tl.constexpr,
-    AT: tl.constexpr,
-    AC: tl.constexpr,
-    AS: tl.constexpr,
+    VT,
+    VC,
+    VS,
+    AT,
+    AC,
+    AS,
+    VZERO,
+    AZERO,
     VANCHOR: tl.constexpr,
     VLOCK: tl.constexpr,
     AANCHOR: tl.constexpr,
@@ -101,7 +104,8 @@ def _update(
     pid = tl.program_id(0)
     video_blocks: tl.constexpr = triton.cdiv(VN, BLOCK)
     if pid < video_blocks:
-        _branch(VX, VV, VM, VA, VL, VO, STATUS, pid, VN, VW, VT, VC, VS, 0, VANCHOR, VLOCK, BLOCK)
+        _branch(VX, VV, VM, VA, VL, VO, STATUS, pid, VN, VW, VT, VC, VS, VZERO,
+                0, VANCHOR, VLOCK, BLOCK)
     else:
         _branch(
             AX,
@@ -117,6 +121,7 @@ def _update(
             AT,
             AC,
             AS,
+            AZERO,
             4,
             AANCHOR,
             ALOCK,
@@ -145,10 +150,14 @@ def fused_update(latents, predictions, static, schedule):
             ]
         )
         shapes.extend([rows.numel(), rows.shape[1]])
-        schedules.extend(schedule[name])
+        schedules.extend(float(value) for value in schedule[name])
         flags.extend([anchor is not None, locked is not None])
         outputs.append(output)
     status = torch.zeros((), dtype=torch.int32, device=latents["video"].device)
     blocks = sum(triton.cdiv(latents[name].numel(), 256) for name in ("video", "audio"))
-    _update[(blocks,)](*args, status, *shapes, *schedules, *flags, 256, enable_fp_fusion=False)
+    # Preserve the Python schedule's zero test even if a nonzero sigma rounds
+    # to zero in FP32. Neither the values nor these flags specialize the kernel.
+    zeros = [schedule[name][1] == 0 for name in ("video", "audio")]
+    _update[(blocks,)](*args, status, *shapes, *schedules, *zeros, *flags, 256,
+                      enable_fp_fusion=False)
     return UpdateResult(*outputs, status)

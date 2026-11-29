@@ -109,6 +109,10 @@ def run(rows, options, observer):
                         load_device="cpu", device=self.worker.device
                     )
                     runtime = H3Runtime(self.worker, self.config)
+                    if getattr(options, "warmup_updates", False):
+                        from .update_warmup import warmup_updates
+
+                        warmup_updates(runtime, rows, observer)
                 observer.storage(
                     "dit_weights",
                     weights=list(runtime.pipeline.transformer.parameters()),
@@ -153,6 +157,14 @@ def run(rows, options, observer):
                         if output.error is not None:
                             raise RuntimeError(f"Request {output.request_id}: {output.error}")
                         outputs.append(output)
+                        if observer.diagnostic:
+                            scheduler = engine._scheduler
+                            observer.storage(
+                                "job_cpu_residency", encoded_inputs=encoded, completed_outputs=outputs,
+                                active=getattr(scheduler, "active", None),
+                                pending=getattr(scheduler, "pending", None),
+                                ingress=getattr(scheduler, "ingress", None),
+                            )
                     return outputs
 
                 return asyncio.run(collect())

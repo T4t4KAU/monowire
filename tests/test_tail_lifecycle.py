@@ -11,7 +11,7 @@ import torch
 
 from monowire.continuous import ContinuousScheduler, PreparedStep, _Request
 from monowire.device_memory import DeviceMemoryLimits, DeviceMemoryPool
-from monowire.models.h3.adapter import H3RequestAdapter
+from monowire.models.h3.adapter import H3RequestAdapter, _StateAdmissionPending
 from monowire.residency import DataHandle, RequestDataManager
 
 
@@ -26,6 +26,30 @@ class Event:
 
 
 class TailLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_initial_staging_does_not_starve_eviction_needed_for_admission(self):
+        m = RequestDataManager("cpu", gpu_bytes=4096, cpu_bytes=32768, pinned_bytes=4096)
+        adapter = H3RequestAdapter(SimpleNamespace(
+            device="cpu", monowire_state_link=SimpleNamespace(manager=m),
+            transformer=SimpleNamespace(arch=SimpleNamespace(time_embed_dim=1))))
+        state = SimpleNamespace(request_id="new", extra={})
+        context = dict(latent_t=1, latent_h=2, latent_w=2, audio_t=1, text_embeddings=torch.ones(1, 1))
+        m.register(DataHandle("old", "data"), torch.ones(1024))
+        try:
+            async def admit():
+                while True:
+                    try:
+                        adapter._reserve_initial_state(state, context)
+                        return
+                    except _StateAdmissionPending:
+                        await asyncio.sleep(.001)
+            await asyncio.wait_for(admit(), 2)
+            self.assertIn("monowire_initial_reservation", state.extra)
+            self.assertIn("host", m.records[DataHandle("old", "data")].copies)
+            self.assertLessEqual(m.pinned_peak, m.pinned_limit)
+        finally:
+            await adapter.close()
+            m.close()
+
     async def test_shared_credit_waits_for_retirement_even_when_admission_failed(self):
         for failed_admission in (False, True):
             with self.subTest(failed_admission=failed_admission):
@@ -42,6 +66,7 @@ class TailLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 key = state.extra["monowire_data_key"]
                 h = DataHandle(key, "latents")
                 m.register_many({h: torch.ones(8)}, reservation=state.extra.pop("monowire_initial_reservation"))
+                m.release_staging(state.extra.pop("monowire_initial_staging"))
                 gate, compute = threading.Event(), Event()
                 original = m._copy
 

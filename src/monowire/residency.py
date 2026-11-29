@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from .channels import ready_event, record_stream
+from .channels import _clear_exception_frames, ready_event, record_stream
 from .memory import storage_bytes
 
 
@@ -26,6 +26,35 @@ def map_tensors(value, fn):
     if isinstance(value, list):
         return [map_tensors(item, fn) for item in value]
     return value
+
+
+def map_storages(value, fn):
+    """Copy each backing storage once, preserving views and dtype aliases.
+
+    The ledger charges storage_bytes(), not the sum of tensor numel(). Copying
+    individual views would both lose aliasing and allocate unaccounted bytes.
+    """
+    copies = {}
+
+    def tensor_copy(tensor):
+        storage = tensor.untyped_storage()
+        key = (tensor.device, storage._cdata)
+        if key not in copies:
+            raw = torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
+                storage, 0, (storage.nbytes(),), (1,))
+            copies[key] = fn(raw)
+        copied = copies[key]
+        if copied.untyped_storage()._cdata == storage._cdata:
+            return tensor
+        result = torch.empty(0, dtype=tensor.dtype, device=copied.device).set_(
+            copied.untyped_storage(), tensor.storage_offset(), tensor.size(), tensor.stride())
+        if tensor.is_conj():
+            result = result.conj()
+        if tensor.is_neg():
+            result = result._neg_view()
+        return result
+
+    return map_tensors(value, tensor_copy)
 
 
 @dataclass(frozen=True)
@@ -79,6 +108,14 @@ class WriteReservation:
     credit: object
     consumed: bool = False
     request_id: str | None = None
+    inflight: bool = False
+
+
+@dataclass(eq=False)
+class StagingReservation:
+    size: int
+    request_id: str
+    inflight: bool = False
 
 
 class RequestDataManager:
@@ -98,6 +135,7 @@ class RequestDataManager:
         if pool is not None and self.pool_credit is None:
             raise BufferError("Cannot reserve the request-state working set")
         self.writes = set()
+        self.staging = set()
         self.backing = {}
         self.retiring = set()
         self.retirement_credits = {}
@@ -219,7 +257,8 @@ class RequestDataManager:
             if reservation is not None:
                 sizes = {handle: storage_bytes(value) for handle, value in values.items()}
                 total = sum(sizes.values())
-                if reservation not in self.writes or reservation.consumed or total > reservation.size:
+                if (reservation not in self.writes or reservation.consumed or reservation.inflight
+                        or total > reservation.size):
                     raise ValueError("Initial data exceeds its preallocation reservation")
                 if reservation.request_id is not None and any(
                         handle.request_id != reservation.request_id for handle in values):
@@ -251,6 +290,111 @@ class RequestDataManager:
                 raise
             for handle, replica in reserved:
                 self.records[handle] = Record(0, {"device": replica}, request_id=handle.request_id)
+
+    def reserve_staging(self, size, *, request_id):
+        """Reserve CPU source storage and pinned upload space before construction."""
+        with self.lock:
+            self.check_active()
+            self.poll()
+            if request_id not in self.backing or request_id in self.retiring:
+                raise ValueError("Initial upload requires active request backing")
+            if size > self.pinned_limit:
+                raise ValueError("Initial metadata exceeds pinned staging budget")
+            if self.pinned_used + size > self.pinned_limit:
+                return None
+            accepted, _ = self._reserve("host", size)
+            if not accepted:
+                self.reclaim("host")
+                return None
+            token = StagingReservation(size, request_id)
+            self.staging.add(token)
+            self.pinned_used += size
+            self.pinned_peak = max(self.pinned_peak, self.pinned_used)
+            return token
+
+    def release_staging(self, token):
+        with self.lock:
+            if token.inflight:
+                raise RuntimeError("Upload still owns its staging reservation")
+            if token in self.staging:
+                self.staging.remove(token)
+                self.used["host"] -= token.size
+                self.pinned_used -= token.size
+
+    def register_initial_async(self, values, *, reservation, staging, ready=None):
+        """Upload CPU leaves on the migration worker, then atomically register.
+
+        CUDA leaves are already owned by reservation and are passed through.
+        ready is only the source producer's event; never capture the caller's
+        unrelated compute stream here. The returned future must be drained on
+        cancellation before the caller releases request state.
+        """
+        with self.lock:
+            self.check_active()
+            if staging not in self.staging or staging.inflight:
+                raise ValueError("Invalid initial staging reservation")
+            if (reservation not in self.writes or reservation.consumed or reservation.inflight
+                    or reservation.request_id != staging.request_id
+                    or any(h.request_id != staging.request_id or h in self.records for h in values)):
+                raise ValueError("Invalid initial device reservation")
+            host = map_tensors(values, lambda t: t if t.device.type == "cpu" else None)
+            if storage_bytes(host) > staging.size:
+                raise ValueError("Initial CPU data exceeds staging reservation")
+            if sum(storage_bytes(value) for value in values.values()) > reservation.size:
+                raise ValueError("Initial data exceeds device reservation")
+            staging.inflight = True
+            reservation.inflight = True
+            try:
+                future = self.worker.submit(self._initialize, values, reservation, staging, ready)
+            except BaseException:
+                staging.inflight = False
+                reservation.inflight = False
+                raise
+            return future
+
+    def _upload_initial(self, values, ready):
+        if self.stream is None:
+            if ready is not None:
+                ready.synchronize()
+            return values
+        torch.cuda.set_device(self.device)
+        with torch.inference_mode(), torch.cuda.stream(self.stream):
+            if ready is not None:
+                self.stream.wait_event(ready)
+            staged = result = None
+            try:
+                staged = map_storages(values, lambda t: t.pin_memory() if t.device.type == "cpu" else t)
+                result = map_storages(staged, lambda t: t.to(self.device, non_blocking=True)
+                                      if t.device.type == "cpu" else t)
+                return result
+            finally:
+                # Includes partial uploads on failure; source storage remains owned.
+                self.stream.synchronize()
+
+    def _initialize(self, values, reservation, staging, ready):
+        result = host = None
+        try:
+            result = self._upload_initial(values, ready)
+            with self.lock:
+                if self.stream is not None:
+                    host = map_tensors(values, lambda t: t if t.device.type == "cpu" else None)
+                    self.transferred_bytes += storage_bytes(host)
+                if staging.request_id in self.retiring:
+                    raise RuntimeError("Initial request retired during upload")
+                reservation.inflight = False
+                self.register_many(result, reservation=reservation)
+        except BaseException as error:
+            # A retained Future/error must not retain partial pinned/GPU copies
+            # after the transfer has drained and its budget is returned.
+            _clear_exception_frames(error)
+            raise
+        finally:
+            with self.lock:
+                reservation.inflight = False
+                staging.inflight = False
+                self.release_staging(staging)
+            values = result = host = None
+            self.notify()
 
     def poll(self):
         with self.lock:
@@ -294,6 +438,7 @@ class RequestDataManager:
                 if (not any(record.request_id == key for record in
                             [*self.records.values(), *self.old_records])
                         and not any(write.request_id == key for write in self.writes)
+                        and not any(token.request_id == key for token in self.staging)
                         and not any(replica.request_id == key for _, replica in self.garbage)):
                     retained = self.retirement_credits.get(key)
                     if retained is not None:
@@ -310,7 +455,7 @@ class RequestDataManager:
         if source.ready is not None:
             source.ready.synchronize()
         if self.stream is None:
-            return map_tensors(source.value, lambda tensor: tensor.clone())
+            return map_storages(source.value, lambda tensor: tensor.clone())
         torch.cuda.set_device(self.device)
         with torch.inference_mode(), torch.cuda.stream(self.stream):
             if location == "host":
@@ -319,14 +464,20 @@ class RequestDataManager:
                     result = torch.empty_like(tensor, device="cpu", pin_memory=True)
                     return result.copy_(tensor, non_blocking=True)
 
-                staged = map_tensors(source.value, to_host)
-                self.stream.synchronize()
+                staged = None
+                try:
+                    staged = map_storages(source.value, to_host)
+                finally:
+                    self.stream.synchronize()
                 # Pageable backing releases scarce pinned staging after the copy.
-                return map_tensors(staged, lambda tensor: tensor.clone())
-            staged = map_tensors(source.value, lambda tensor: tensor.pin_memory())
-            result = map_tensors(staged, lambda tensor: tensor.to(self.device, non_blocking=True))
-            self.stream.synchronize()
-            return result
+                return map_storages(staged, lambda tensor: tensor.clone())
+            staged = result = None
+            try:
+                staged = map_storages(source.value, lambda tensor: tensor.pin_memory())
+                result = map_storages(staged, lambda tensor: tensor.to(self.device, non_blocking=True))
+                return result
+            finally:
+                self.stream.synchronize()
 
     def prefetch(self, handle, *, version, location="device", reclaim=True, exclude=()):
         with self.lock:
@@ -438,6 +589,8 @@ class RequestDataManager:
 
     def discard_output(self, reservation, *, value=None, ready=None):
         with self.lock:
+            if reservation.inflight:
+                raise RuntimeError("Initial upload still owns device reservation")
             if not reservation.consumed:
                 reservation.consumed = True
                 self.writes.discard(reservation)
@@ -543,6 +696,8 @@ class RequestDataManager:
                 pinned_bytes=self.pinned_used,
                 pinned_peak=self.pinned_peak,
                 transferred_bytes=self.transferred_bytes,
+                initial_staging_bytes=sum(t.size for t in self.staging),
+                initial_uploads=sum(t.inflight for t in self.staging),
                 records=len(self.records),
                 prefetch_reserved_bytes=self._claim_deficit(),
                 backing_reserved_bytes=sum(self.backing.values()),
@@ -582,6 +737,8 @@ class RequestDataManager:
 
         with self.lock:
             drain()
+            for token in list(self.staging):
+                self.release_staging(token)
             for reservation in list(self.writes):
                 try:
                     self.discard_output(reservation)

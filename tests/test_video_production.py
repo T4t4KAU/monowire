@@ -18,7 +18,7 @@ import torch
 from benchmark.video_production.analyze import compare, summarize_case
 from benchmark.video_production.profile_worker import profile_command
 from benchmark.video_production.run import validate_case
-from benchmark.video_production.telemetry import Observer, tensor_metadata
+from benchmark.video_production.telemetry import Observer, tensor_metadata, device_memory_sample
 from benchmark.video_production.workload import (
     build_workload,
     canonical_hash,
@@ -116,6 +116,19 @@ class ProductionWorkload(unittest.TestCase):
 
 
 class ProductionMemory(unittest.TestCase):
+    def test_device_sample_preserves_unmatched_pids_without_attribution(self):
+        nvml = SimpleNamespace(
+            nvmlDeviceGetMemoryInfo=lambda _: SimpleNamespace(used=900, total=1000),
+            nvmlDeviceGetUUID=lambda _: b"GPU-test",
+            nvmlDeviceGetUtilizationRates=lambda _: SimpleNamespace(gpu=70, memory=20),
+            nvmlDeviceGetPowerUsage=lambda _: 120000)
+        sample = device_memory_sample(nvml, "handle", [
+            SimpleNamespace(pid=123, usedGpuMemory=800),
+            SimpleNamespace(pid=456, usedGpuMemory=2**64-1)])
+        self.assertEqual(sample["compute_processes"], [dict(pid=123, bytes=800), dict(pid=456, bytes=None)])
+        self.assertEqual(sample["gpu_utilization_percent"], 70)
+        self.assertNotIn("nvml_process_bytes", sample)
+
     def test_aliases_are_deduplicated_but_equal_copies_are_not(self):
         x = torch.ones(8)
         root = {"tensor": x, "view": x[:3], "copy": x.clone()}

@@ -11,6 +11,30 @@ def instrument(observer, *, monowire=False):
     from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
 
     with ExitStack() as stack:
+        if monowire:
+            import torch
+
+            if torch.cuda.is_available():
+                from monowire.models.h3 import update_triton
+
+                original_update = update_triton.fused_update
+                variants = set()
+
+                def observed_update(latents, predictions, static, schedule):
+                    key = tuple((name, tuple(latents[name].shape), str(latents[name].dtype),
+                                 str(predictions[name].dtype), static[name].get("anchor") is not None,
+                                 static[name].get("locked") is not None) for name in ("video", "audio"))
+                    if key not in variants:
+                        variants.add(key)
+                        observer.emit("fused_variant_first_use", variant=key,
+                                      warmup=getattr(observer, "warming_updates", False))
+                    return original_update(latents, predictions, static, schedule)
+
+                stack.enter_context(patch.object(update_triton, "fused_update", observed_update))
+            if observer.diagnostic:
+                from .storage_probe import storage_probe
+
+                stack.enter_context(storage_probe(observer))
 
         def wrap(cls, method, category, gpu=True):
             original = getattr(cls, method)
@@ -101,7 +125,9 @@ def instrument(observer, *, monowire=False):
             from monowire.models.h3.adapter import H3RequestAdapter, H3StageAdapter
             from monowire.models.h3.encoder_pp import QwenPPTextModel
 
-            wrap(H3RequestAdapter, "prepare_batch", "dit")
+            # Count one actual DiT stage call per rank. Counting preparation as
+            # another DiT call would start/stop rank0's capture twice as early.
+            wrap(H3RequestAdapter, "prepare_batch", "prepare")
             wrap(H3StageAdapter, "compute", "dit")
             wrap(QwenPPTextModel, "forward", "encode")
             if observer.diagnostic:
@@ -151,6 +177,8 @@ def instrument(observer, *, monowire=False):
                 trace_call(tail, "update_latents", "tail/latent_update")
                 trace_call(tail, "check_status", "tail/status_check")
                 trace_call(RequestDataManager, "_copy", "state/transfer")
+                trace_call(RequestDataManager, "register_initial_async", "admission/submit_upload")
+                trace_call(RequestDataManager, "_upload_initial", "admission/upload")
 
                 from monowire.channels import BufferedSender, InFlightQueue, TensorChannel
                 from monowire.transport import _StageService

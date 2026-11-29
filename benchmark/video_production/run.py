@@ -173,6 +173,8 @@ def parser():
     launch.add_argument("--queue-policy", choices=["count", "ring", "pool"], default="count")
     launch.add_argument("--receive-prefetch", type=int, default=2)
     launch.add_argument("--diagnostic", action="store_true")
+    launch.add_argument("--warmup-updates", action="store_true",
+                        help="Preload workload-shaped tail fused kernels; included in job time")
     launch.add_argument("--sample-interval", type=float, default=1.0)
     launch.add_argument("--profiler", choices=["none", "nsys"], default="none")
     launch.add_argument(
@@ -299,6 +301,7 @@ def main():
             commands=commands,
             scope="fresh-process full generation, no saved media",
             warmup=False,
+            fused_update_warmup=args.warmup_updates,
             diagnostic=args.diagnostic or args.profiler != "none",
         ),
     )

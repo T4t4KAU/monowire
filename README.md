@@ -600,3 +600,23 @@ time, and dispatch gaps are not automatically GPU idle time.
 Do not promote the experimental path until a full-model correctness smoke and
 repeated GPU throughput comparisons pass. The existing production run and its
 frozen source are not changed by enabling or testing this checkout.
+
+# Synchronization regression checks
+
+Managed tail admission reserves CPU and pinned staging before constructing its
+static metadata. The request-state worker uploads on its own stream and installs
+the complete dependency set atomically. Cancellation drains that upload before
+returning its reservations. Migration preserves storage aliases, offsets and
+strides so that physical copies match the residency ledger.
+
+The fused Euler kernel takes schedule values at runtime; changing a timestep or
+sigma does not create another specialization. Shapes, dtypes and condition flags
+still select variants. Reference updates construct constants on the device, and
+multi-request packing reuses existing GPU sequence boundaries.
+
+`benchmark.video_production.run run --warmup-updates` explicitly executes the
+workload-shaped FL2VA fused variants before serving. Its duration is included in
+full-job timing and reported separately; it is not a full-model warmup. Diagnostic
+storage snapshots and ordinary memory samples follow `--sample-interval` (use
+10 seconds for large runs). Phase boundary samples are retained. Count queue
+backpressure and safe completion/cleanup waits remain in place.

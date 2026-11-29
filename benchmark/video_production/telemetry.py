@@ -78,6 +78,8 @@ def process_memory():
                 key, _, value = line.partition(":")
                 if key in wanted:
                     result[key + "_bytes"] = int(value.split()[0]) * 1024
+                elif key == "NSpid":
+                    result["namespace_pids"] = [int(pid) for pid in value.split()]
         except (FileNotFoundError, PermissionError):
             pass
     try:
@@ -87,6 +89,28 @@ def process_memory():
                 result["host_" + key + "_bytes"] = int(value.split()[0]) * 1024
     except OSError:
         pass
+    return result
+
+
+def device_memory_sample(nvml, handle, processes):
+    """Device totals remain useful when NVML exposes host-namespace PIDs."""
+    info = nvml.nvmlDeviceGetMemoryInfo(handle)
+    uuid = nvml.nvmlDeviceGetUUID(handle)
+    result = dict(uuid=uuid.decode() if isinstance(uuid, bytes) else uuid,
+                  device_used_bytes=info.used, device_total_bytes=info.total,
+                  compute_processes=[dict(pid=p.pid, bytes=p.usedGpuMemory
+                                          if isinstance(p.usedGpuMemory, int)
+                                          and 0 <= p.usedGpuMemory <= info.total else None)
+                                     for p in processes])
+    try:
+        util = nvml.nvmlDeviceGetUtilizationRates(handle)
+        result.update(gpu_utilization_percent=util.gpu, memory_utilization_percent=util.memory)
+    except Exception as exc:
+        result["utilization_error"] = type(exc).__name__
+    try:
+        result["power_milliwatts"] = nvml.nvmlDeviceGetPowerUsage(handle)
+    except Exception as exc:
+        result["power_error"] = type(exc).__name__
     return result
 
 
@@ -148,6 +172,12 @@ class Observer:
             )
 
     def memory(self, label="periodic"):
+        now = time.monotonic()
+        if not label.endswith(("_start", "_end")):
+            with self.lock:
+                if now - getattr(self, "_last_memory_sample", float("-inf")) < self.interval:
+                    return
+                self._last_memory_sample = now
         import torch
 
         values = process_memory()
@@ -160,10 +190,13 @@ class Observer:
             )
         if self.nvml is not None:
             devices = []
+            device_totals = []
             try:
                 for index in range(self.nvml.nvmlDeviceGetCount()):
                     handle = self.nvml.nvmlDeviceGetHandleByIndex(index)
                     processes = self.nvml.nvmlDeviceGetComputeRunningProcesses(handle)
+                    if self.rank == 0:
+                        device_totals.append(device_memory_sample(self.nvml, handle, processes))
                     for process in processes:
                         if process.pid != os.getpid():
                             continue
@@ -184,6 +217,10 @@ class Observer:
                             )
                         )
                 values["nvml"] = devices
+                if self.rank == 0:
+                    # Explicitly device-wide, never misattribute another PID's
+                    # memory to this rank when PID namespaces differ.
+                    values["nvml_devices"] = device_totals
                 # These are this process's observed allocations, not a sum of
                 # all GPUs' independent peaks. UUID-level device totals remain raw.
                 if devices and all(item["process_bytes"] is not None for item in devices):
@@ -217,6 +254,12 @@ class Observer:
         if self.diagnostic:
             import torch
 
+            now = time.monotonic()
+            last = getattr(self, "_storage_sample_times", {})
+            if now - last.get(label, float("-inf")) < self.interval:
+                return
+            last[label] = now
+            self._storage_sample_times = last
             details = tensor_metadata(roots)
             if torch.cuda.is_initialized():
                 device = f"cuda:{torch.cuda.current_device()}"
