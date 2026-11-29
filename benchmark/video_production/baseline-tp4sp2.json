@@ -1,0 +1,16 @@
+{
+  "backend": "omni",
+  "tp": 4,
+  "sp": 2,
+  "omni_batch": 1,
+  "text_encoder_tp": 8,
+  "vae_patch_parallel": 8,
+  "vae_use_tiling": true,
+  "omni_cpu_offload": true,
+  "batch_sweep": [
+    1,
+    2,
+    4
+  ],
+  "note": "TP4SP2 is the primary baseline; batch selection pending measured throughput and 24 GiB feasibility. Historical TP2/TP8 retained as ablations."
+}
