@@ -3380,6 +3380,8 @@ class MiniMaxH3Pipeline(
 
     def prepare_encode(self, state: StepRequestState, **kwargs: Any) -> StepRequestState:
         """Run every request-level stage once and seed the per-request step state."""
+        before_denoise = kwargs.pop("before_denoise", None)
+        prepared_context = kwargs.pop("prepared_context", None)
         del kwargs
         # Two request-mode features have no place in the shared step contract:
         # a request state carries exactly one latent tensor, and distributed
@@ -3421,10 +3423,11 @@ class MiniMaxH3Pipeline(
                 "loop and the step contract carries one schedule per request. Drop --step-execution, "
                 "or keep latent_upscale without latent_refine."
             )
-        context = self._prepare_request_inputs(
-            state.prompt,
-            state.sampling,
-        )
+        context = prepared_context
+        if context is None:
+            context = self._prepare_request_inputs(state.prompt, state.sampling)
+        if before_denoise is not None:
+            before_denoise(context)
         inputs = self._build_denoise_inputs(
             **self._denoise_kwargs(context),
             precomputed_initial_noise=context.pop("precomputed_initial_noise", None),

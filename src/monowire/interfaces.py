@@ -7,6 +7,13 @@ Request and stage adapters may optionally implement accepts_batch(items, candida
 to cap a batch by model workload. The scheduler passes PreparedSteps; the stage
 actor passes exported items. The first item is always accepted for forward progress.
 The predicate must be pure and must not allocate device tensors.
+
+Adapters with asynchronous storage may implement poll() and
+release_memory_lease(request_id, lease). The latter takes ownership of the lease
+even when admission failed and releases it after all storage uses retire; poll()
+runs before admission so retirement can return capacity without a new request.
+cancellable_admission=True opts into task cancellation during admit(); the
+adapter must drain issued work and clean up before propagating CancelledError.
 """
 
 import asyncio

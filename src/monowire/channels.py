@@ -3,6 +3,7 @@
 import queue
 import threading
 import time
+import traceback
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, fields, is_dataclass
@@ -245,6 +246,7 @@ class ReceivedMessage:
 
     value: dict
     ready: torch.cuda.Event | None = None
+    admission: object = None
 
     def on_current_stream(self):
         """Order consumption after reception without blocking the host thread."""
@@ -282,6 +284,9 @@ class TensorChannel:
         self.async_transport = async_transport
         self.dictionary = TensorDictionary()
         self.receive_buffers = None
+        self.receive_admission = None
+        self.admission_protocol = False
+        self.wire_memory_pool = memory_pool
 
     def _context(self):
         if self.stream is None:
@@ -326,24 +331,26 @@ class TensorChannel:
         if not self.async_transport:
             self.inflight.drain()
 
-    def send(self, message, ready=None):
+    def send(self, message, ready=None, *, retained=None):
         # A non-contiguous tensor may require a contiguous wire copy.
         self.inflight.reserve(2 * storage_bytes(message) if self.inflight.byte_capacity else 0)
         tensors = []
         spec = _encode(message, tensors, self.dictionary)
         dist.send_object_list([spec], dst=self.destination, group=self.cpu_group)
         lease = None
-        if self.memory_pool is not None:
+        if self.memory_pool is not None or self.admission_protocol:
             approval = [None]
             dist.recv_object_list(approval, src=self.destination, group=self.cpu_group)
             if approval[0] is not True:
                 raise RuntimeError(f"Downstream memory admission rejected: {approval[0]}")
+        wire_pool = self.wire_memory_pool
+        if wire_pool is not None:
             copies = sum(
                 t.numel() * t.element_size() for t in tensors if t.is_cuda and not t.is_contiguous()
             )
-            if copies > self.memory_pool.capacities["wire"]:
+            if copies > wire_pool.capacities["wire"]:
                 raise ValueError("Wire copies exceed the configured progress margin")
-            lease = self.memory_pool.reserve(copies, purpose="wire")
+            lease = wire_pool.reserve(copies, purpose="wire")
         buffers, works = [], []
         with torch.inference_mode(), self._context():
             if ready is not None:
@@ -354,8 +361,15 @@ class TensorChannel:
             finally:
                 done = ready_event(self.device)
                 if lease is not None:
-                    self.memory_pool.retain(done, None, lease)
-                self._finish_transfer(done, (message, tensors, buffers, works))
+                    wire_pool.retain(done, None, lease)
+                resources = (message, tensors, buffers, works)
+                if retained is not None:
+                    # The channel and managed-state completion share one owner.
+                    # Checking that completion can drop transport aliases even
+                    # when this channel remains idle until its next heartbeat.
+                    retained.event, retained.resources = done, resources
+                    resources = retained
+                self._finish_transfer(done, resources)
                 retire_message(message, done)
 
     def recv(self):
@@ -403,6 +417,19 @@ class TensorChannel:
                 if lease is not None:
                     lease.close()
                 raise
+        admission = None
+        if self.admission_protocol:
+            try:
+                admission = self.receive_admission(metadata[0])
+            except Exception as error:
+                dist.send_object_list([str(error)], dst=self.source, group=self.cpu_group)
+                raise
+            try:
+                dist.send_object_list([True], dst=self.source, group=self.cpu_group)
+            except BaseException:
+                if admission is not None:
+                    admission.close()
+                raise
         tensors, works = [], []
         success = False
         with torch.inference_mode(), self._context():
@@ -426,7 +453,9 @@ class TensorChannel:
                         message[SLOT_KEY] = [lease]
                     else:
                         self.memory_pool.retain(done, None, lease)
-        return ReceivedMessage(message, done if self.async_transport else None)
+                if not success and admission is not None:
+                    admission.close(value=locals().get("message"), ready=done)
+        return ReceivedMessage(message, done if self.async_transport else None, admission)
 
     def drain(self):
         """Finish transfers before dropping storage or destroying process groups."""
@@ -486,6 +515,53 @@ def close_channels(channels):
         raise ExceptionGroup("Pipeline channel teardown failed", errors)
 
 
+@dataclass
+class _SendCompletion:
+    """An event whose completion also releases the transport's tensor aliases.
+
+    Only publish to the managed owner after send() has returned and the sender
+    has dropped its own message reference. The in-flight queue retains this
+    holder, not a second copy of its resources. No queue mutation or host wait
+    is needed when a different thread polls a managed replica for eviction.
+    """
+
+    event: object = None
+    resources: object = None
+
+    def query(self):
+        if self.event is not None and not self.event.query():
+            return False
+        self.resources = None
+        return True
+
+    def synchronize(self):
+        if self.event is not None:
+            self.event.synchronize()
+        self.resources = None
+
+
+def _clear_exception_frames(error):
+    # A stored send failure must not become an independent owner of tensors in
+    # completed send/_transfer frames. Preserve the traceback and error chain,
+    # while the completion holder protects any work that is still outstanding.
+    pending, seen = [error], set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        traceback.clear_frames(current.__traceback__)
+        pending.extend((current.__cause__, current.__context__))
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+
+
+@dataclass
+class _TrackedMessage:
+    message: object
+    callback: object
+
+
 class BufferedSender:
     """Own an edge's sends, heartbeats and final STOP on one I/O thread."""
 
@@ -511,7 +587,9 @@ class BufferedSender:
         if self.error is not None:
             raise RuntimeError("Pipeline sender failed") from self.error
 
-    def submit(self, message, ready=None):
+    def submit(self, message, ready=None, *, on_sent=None):
+        if on_sent is not None:
+            message = _TrackedMessage(message, on_sent)
         deadline = time.monotonic() + SHUTDOWN_TIMEOUT
         with self.publication:
             while True:
@@ -525,11 +603,39 @@ class BufferedSender:
                         raise TimeoutError("Pipeline send queue did not drain") from None
                     self.publication.wait(min(remaining, 0.1))
 
-    def submit_nowait(self, message, ready=None):
+    def submit_nowait(self, message, ready=None, *, on_sent=None):
         """Publish from the sole ingress owner after checking queue capacity."""
+        if on_sent is not None:
+            message = _TrackedMessage(message, on_sent)
         with self.publication:
             self.check()
             self.queue.put_nowait((message, ready))
+
+    def _fence(self, message, ready=None, completion=None):
+        completion = completion or _SendCompletion(event=ready)
+        stream = getattr(self.channel, "stream", None)
+        if stream is not None:
+            if ready is not None:
+                stream.wait_event(ready)
+            completion.event = torch.cuda.Event()
+            completion.event.record(stream)
+        # Also retire packets rejected before TensorChannel reached its transfer
+        # block. Neither this descriptor nor the sender frame may keep aliases
+        # after the callback allows the managed owner to recycle its budget.
+        retire_message(message.message, completion)
+        message.message = None
+        callback, message.callback = message.callback, None
+        callback(completion)
+
+    def _send_tracked(self, message, ready):
+        completion = _SendCompletion(event=ready)
+        try:
+            self.channel.send(message.message, ready, retained=completion)
+        except BaseException as error:
+            _clear_exception_frames(error)
+            raise
+        finally:
+            self._fence(message, ready, completion)
 
     def _capacity_changed(self):
         with self.publication:
@@ -553,7 +659,10 @@ class BufferedSender:
                     if isinstance(self.queue, ByteQueue):
                         self.queue.task_done()
                     return
-                self.channel.send(message, ready)
+                if isinstance(message, _TrackedMessage):
+                    self._send_tracked(message, ready)
+                else:
+                    self.channel.send(message, ready)
                 if isinstance(self.queue, ByteQueue):
                     self.queue.task_done()
                     self._capacity_changed()
@@ -571,7 +680,10 @@ class BufferedSender:
             while True:
                 try:
                     abandoned, completion = self.queue.get_nowait()
-                    retire_message(abandoned, completion)
+                    if isinstance(abandoned, _TrackedMessage):
+                        self._fence(abandoned, completion)
+                    else:
+                        retire_message(abandoned, completion)
                 except queue.Empty:
                     break
             if self.on_error is not None:

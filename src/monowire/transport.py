@@ -49,6 +49,7 @@ class PipelineExecutor:
         self.closed = False
         self.sealed = False
         self._seal_task = None
+        self.state_link = getattr(stage, "state_link", None)
 
     def start(self, *, on_capacity=None):
         """Keep the return/control channel live for the entire service lifetime."""
@@ -56,6 +57,11 @@ class PipelineExecutor:
         if self.failure_signal is None:
             loop = asyncio.get_running_loop()
             self.failure_signal = loop.create_future()
+            if self.state_link is not None:
+                self.state_link.start(
+                    lambda error: loop.call_soon_threadsafe(self._fail, error),
+                    (lambda: loop.call_soon_threadsafe(on_capacity)) if on_capacity else None,
+                )
             if self.topology.edges:
                 self.sender = BufferedSender(
                     self.channels[self.rank, self.topology.ingress_replicas],
@@ -97,10 +103,11 @@ class PipelineExecutor:
             if item.get("error"):
                 future.set_exception(RuntimeError(item["error"]))
             else:
-                record_stream(item["hidden"])
+                output = item["result"] if "result" in item else item["hidden"]
+                record_stream(output)
                 if getattr(future, "memory_lease", None) is not None:
-                    future.memory_lease.update(item["hidden"])
-                future.set_result(item["hidden"])
+                    future.memory_lease.update(output)
+                future.set_result(output)
             del self.waiting[item["ticket"]]
 
     async def _receive(self):
@@ -132,6 +139,10 @@ class PipelineExecutor:
                         for item in message.get("items", ()):
                             if item.get("hidden") is not None:
                                 item["hidden"] = item["hidden"].clone()
+                            if "result" in item:
+                                from .residency import map_tensors
+
+                                item["result"] = map_tensors(item["result"], lambda t: t.clone())
                     self._deliver(message)
             except Exception as error:
                 # Continue draining after a protocol error so peers can STOP.
@@ -178,9 +189,12 @@ class PipelineExecutor:
     @property
     def can_submit(self):
         """The sole publisher checks capacity before exporting a miss batch."""
-        return self.sender is None or not self.sender.queue.full()
+        return (self.sender is None or not self.sender.queue.full()) and (
+            self.state_link is None or self.state_link.can_send())
 
     def can_submit_prepared(self, prepared):
+        if self.state_link is not None and not self.state_link.can_send(prepared):
+            return False
         if self.sender is None or not isinstance(self.sender.queue, ByteQueue):
             return self.can_submit
         # H3 export preserves row shapes. Charge the entire prepared payload
@@ -223,12 +237,14 @@ class PipelineExecutor:
             for future, item in zip(futures, items, strict=True):
                 future.set_result(item["hidden"])
             return futures
-        for item, future in zip(items, futures, strict=True):
-            ticket = self.next_ticket
-            self.next_ticket += 1
-            self.waiting[ticket] = future
-            item["ticket"] = ticket
         try:
+            for item, future in zip(items, futures, strict=True):
+                ticket = self.next_ticket
+                self.next_ticket += 1
+                self.waiting[ticket] = future
+                item["ticket"] = ticket
+                if self.state_link is not None:
+                    self.state_link.submit(item.pop("tail_state"), ticket, item.pop("data_leases"))
             self.sender.submit_nowait({"items": items}, ready_event(self.stage.group.device))
         except Exception as error:
             self._fail(error)
@@ -243,10 +259,22 @@ class PipelineExecutor:
         """
         if self._seal_task is None:
             self.sealed = True
-            if self.sender is not None:
-                self._seal_task = asyncio.create_task(asyncio.to_thread(self.sender.close))
+            self._seal_task = asyncio.create_task(self._seal_senders())
         if self._seal_task is not None:
             await asyncio.shield(self._seal_task)
+
+    async def _seal_senders(self):
+        operations = []
+        if self.state_link is not None:
+            operations.append(asyncio.to_thread(self.state_link.close_sender))
+        if self.sender is not None:
+            operations.append(asyncio.to_thread(self.sender.close))
+        results = await asyncio.gather(*operations, return_exceptions=True)
+        errors = [result for result in results if isinstance(result, Exception)]
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("Pipeline senders failed to seal", errors)
 
     async def close(self):
         if self.closed:
@@ -359,10 +387,14 @@ def serve_stage(
 class _StageService:
     """Own one suffix actor's receive credits, batching and I/O worker lifetime."""
 
+    tail_updates = None
+    tail_pending = ()
+
     def __init__(self, stage, topology, channels, batch_size, on_event, *, async_transport=True):
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("Downstream batch size must be a positive integer")
         self.stage = stage
+        self.topology = topology
         self.memory_pool = next(
             (
                 c.memory_pool
@@ -421,13 +453,15 @@ class _StageService:
         self.computations = InFlightQueue(
             topology.buffer_size, byte_capacity=topology.buffer_bytes, memory_pool=self.memory_pool
         )
+        self.tail_updates = getattr(stage, "tail_updates", None)
+        self.tail_pending = deque()
 
     def run(self):
         for thread in self.receivers:
             thread.start()
         failure = None
         try:
-            while len(self.stopped) < len(self.sources) or self.pending:
+            while len(self.stopped) < len(self.sources) or self.pending or self.tail_pending:
                 self.computations.reserve()
                 envelope = self._next_batch()
                 if envelope is not None:
@@ -482,6 +516,8 @@ class _StageService:
                 received.release()
 
     def _next_batch(self):
+        if self.tail_updates is not None:
+            return self._next_tail_batch()
         if self.rank != self.first_rank:
             envelope = self._receive()
             if envelope is not None:
@@ -497,6 +533,51 @@ class _StageService:
         if not self.pending:
             return None
         return self._pack_pending_batch()
+
+    def _next_tail_batch(self):
+        for sender in self.senders.values():
+            sender.check()
+        if not self.tail_updates.can_accept():
+            time.sleep(0.001)
+            return None
+        # Keep receive credits until both hidden and request state are ready.
+        # Never insert a missing request's dependency ahead of unrelated work.
+        if len(self.tail_pending) < self.topology.receive_prefetch:
+            try:
+                received = self.incoming.get(timeout=0.001 if not self.tail_pending else 0)
+            except queue.Empty:
+                received = None
+            if received is not None:
+                message = received.message
+                if "failure" in message:
+                    received.release()
+                    raise RuntimeError(message["failure"])
+                if message.get("stop"):
+                    self.stopped.add(received.owner)
+                    received.release()
+                else:
+                    self.tail_pending.append(received)
+        for received in self.tail_pending:
+            message = received.message
+            # PP2 still receives the ingress item form; pack it on this actor.
+            identity = (message["items"][0]["state_route"] if self.rank == self.first_rank
+                        else message["state_routes"][0])
+            if ((received.ready is None or received.ready.query())
+                    and self.tail_updates.ready(tuple(identity))):
+                self.tail_pending.remove(received)
+                if received.ready is not None:
+                    received.ready.wait()
+                if self.rank == self.first_rank:
+                    for item in message["items"]:
+                        item["owner"] = received.owner
+                    self.pending.append(received)
+                    return self._pack_pending_batch()
+                record_stream(message)
+                received.release()
+                return message
+        if self.tail_pending:
+            time.sleep(0.001)
+        return None
 
     def _pack_pending_batch(self):
         """Merge compatible requests across owners, preserving each packet's credit."""
@@ -539,6 +620,8 @@ class _StageService:
         record_stream(items)
         routes = [(item["owner"], item["ticket"], item["hidden"].shape[0]) for item in items]
         envelope = {"routes": routes}
+        if "state_route" in items[0]:
+            envelope["state_routes"] = [item["state_route"] for item in items]
         if uses:
             envelope[SLOT_KEY] = uses
         try:
@@ -590,7 +673,11 @@ class _StageService:
             ready = ready_event(self.stage.group.device)
             self.computations.track(ready, envelope)
         if self.rank == self.last_rank:
-            self._return_results(envelope, ready)
+            if self.tail_updates is not None:
+                with self.memory_pool.workspace() if self.memory_pool else nullcontext():
+                    self.tail_updates.project(envelope, self.senders[routes[0][0]])
+            else:
+                self._return_results(envelope, ready)
         else:
             try:
                 self.senders[self.rank + 1].submit(envelope, ready)
@@ -633,6 +720,10 @@ class _StageService:
 
     def _close(self):
         self.draining.set()
+        while self.tail_pending:
+            packet = self.tail_pending.popleft()
+            retire_message(packet.message, packet.ready)
+            packet.release()
         while self.pending:
             packet = self.pending.popleft()
             retire_message(packet.message, packet.ready)
@@ -659,9 +750,19 @@ class _StageService:
             self.computations.drain()
         except Exception as error:
             errors.append(error)
+        if self.tail_updates is not None:
+            try:
+                self.tail_updates.drain_completions()
+            except Exception as error:
+                errors.append(error)
         for sender in self.senders.values():
             try:
                 sender.close()
+            except Exception as error:
+                errors.append(error)
+        if self.tail_updates is not None:
+            try:
+                self.tail_updates.close()
             except Exception as error:
                 errors.append(error)
         return errors

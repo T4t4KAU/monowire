@@ -4,9 +4,13 @@ import argparse
 import json
 from pathlib import Path
 
+from .update_config import add_update_arguments, update_options
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_update_arguments(parser)
+    parser.add_argument("--queue-policy", choices=("count", "ring", "pool"), default="count")
     parser.add_argument("--model", required=True)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--prompt", action="append", help="Repeat for multiple requests")
@@ -213,6 +217,8 @@ def main():
             microbatch_size=args.microbatch_size,
             downstream_batch_size=args.downstream_batch_size,
             async_transport=args.async_transport,
+            queue_policy=args.queue_policy,
+            **update_options(args),
         ),
         cache=CacheConfig(
             args.cache,

@@ -11,6 +11,19 @@ from monowire.topology import PipelineTopology
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_tail_update_requires_explicit_capacity_and_bs1(self):
+        self.assertEqual(ContinuousConfig().update_location, "ingress")
+        with self.assertRaisesRegex(ValueError, "explicit positive"):
+            ContinuousConfig(32, 1, 1, update_location="tail")
+        budgets = dict(state_gpu_bytes=4096, state_cpu_bytes=8192, state_pinned_bytes=2048)
+        for kernel in ("reference", "fused"):
+            config = ContinuousConfig(
+                32, 1, 1, update_location="tail", update_kernel=kernel, **budgets
+            )
+            self.assertEqual(config.update_kernel, kernel)
+        with self.assertRaisesRegex(ValueError, "BS1"):
+            ContinuousConfig(32, 2, 2, update_location="tail", **budgets)
+
     def test_receive_prefetch_is_independent_of_storage_count(self):
         topology = PipelineTopology((6, 44), buffer_size=9)
         self.assertEqual(topology.receive_prefetch, 2)
@@ -21,6 +34,7 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_count_remains_default_and_explicit_option(self):
         for config in (ContinuousConfig(), ContinuousConfig(queue_policy="count")):
+            self.assertEqual(config.queue_policy, "count")
             self.assertEqual(config.resolved_queue_policy, "count")
             self.assertIsNone(config.memory_limits)
             self.assertTrue(config.async_transport)

@@ -37,6 +37,7 @@ class FL2VAAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.pipeline._build_denoise_inputs = lambda **inputs: inputs["inputs"]
         self.pipeline.decode = Mock(return_value=(torch.zeros(1, 3, 1, 32, 32), torch.zeros(2, 16)))
         self.pipeline.transformer = SimpleNamespace(
+            arch=SimpleNamespace(time_embed_dim=8),
             start_layer=0,
             end_layer=1,
             adaln_cache=None,
@@ -71,6 +72,7 @@ class FL2VAAdapterTests(unittest.IsolatedAsyncioTestCase):
             img_pos=torch.arange(count),
             audio_pos=torch.arange(2),
             locked_audio_rows=None,
+            static_kwargs={"update_mask": mask},
             forward_kwargs=lambda **kwargs: kwargs,
         )
         return dict(
@@ -81,6 +83,8 @@ class FL2VAAdapterTests(unittest.IsolatedAsyncioTestCase):
             latent_h=2,
             latent_w=2,
             audio_t=1,
+            visual_condition=anchors,
+            text_embeddings=torch.ones(1, 8),
             inputs=dict(
                 branch=branch,
                 video_rows=torch.ones(count, 96),
@@ -91,6 +95,48 @@ class FL2VAAdapterTests(unittest.IsolatedAsyncioTestCase):
                 sigmas_audio=[1.0, 0.5, 0.0],
             ),
         )
+
+    async def test_managed_tail_commit_keeps_latents_out_of_native_state(self):
+        import asyncio
+
+        from monowire.continuous import ContinuousConfig
+        from monowire.models.h3.tail import TailIngress
+        from monowire.models.h3.update import update_latents
+
+        config = ContinuousConfig(4, 1, 1, update_location="tail", state_gpu_bytes=32768,
+                                  state_cpu_bytes=32768, state_pinned_bytes=16384)
+        link = TailIngress(None, config, "cpu")
+        self.adapter.state_link = link
+        state = await self.admit("managed", [7.0], "fl2va")
+        try:
+            for step in range(2):
+                while not self.adapter.ready_to_prepare(self.adapter.prepare(state)):
+                    await asyncio.sleep(0.001)
+                self.assertIsNone(state.latents)
+                prepared = self.adapter.prepare_batch([self.adapter.prepare(state)])[0]
+                leases = prepared.payload["data_leases"]
+                latents, static = leases[0].value, leases[1].value
+                result = update_latents(latents, {name: torch.ones_like(value)
+                                                 for name, value in latents.items()},
+                                        static, prepared.payload["tail_state"]["schedule"])
+                for lease in state.extra.pop("monowire_data_leases"):
+                    link.manager.release(lease)
+                completion = dict(kind="tail_update", key=state.extra["monowire_data_key"],
+                                  step=step, version=step + 1, video=result.video, audio=result.audio)
+                self.adapter.commit(state, prepared, completion)
+                self.assertEqual(state.step_index, step + 1)
+                self.assertEqual(state.extra[self.native._STEP_VIDEO_SOLVER].step_index, step + 1)
+                self.assertIsNone(state.latents)
+                with self.assertRaisesRegex(ValueError, "Stale"):
+                    self.adapter.commit(state, prepared, completion)
+                torch.testing.assert_close(result.video[0], torch.full((96,), 1 + (step+1)*0.5))
+                torch.testing.assert_close(result.video[1], torch.full((96,), 7.0))
+            output = await self.adapter.finish(state)
+            self.assertEqual(output.output[0].shape, (1, 1, 32, 32, 3))
+            self.assertIsNone(state.latents)
+        finally:
+            self.adapter.release(state)
+            link.close()
 
     def prepare_forward(self, **inputs):
         video, audio = inputs["video_rows"], inputs["audio_rows"]

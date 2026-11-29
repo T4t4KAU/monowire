@@ -18,6 +18,30 @@ class AffineBlock(nn.Module):
 
 
 class PartitionTests(unittest.TestCase):
+    def test_output_head_moves_without_copying_input_modules(self):
+        weights = [
+            (name, i)
+            for i, name in enumerate(
+                [
+                    "blocks.0.weight",
+                    "blocks.1.weight",
+                    "video_patch_proj.weight",
+                    "final_layer.video_out.weight",
+                    "final_layer.adaln.weight",
+                    "time_embedder.weight",
+                ]
+            )
+        ]
+        ingress = dict(local_weights(weights, 0, 1, include_io=True, include_output=False))
+        tail = dict(local_weights(weights, 1, 2, include_io=False, include_output=True))
+        self.assertEqual(
+            set(ingress), {"blocks.0.weight", "video_patch_proj.weight", "time_embedder.weight"}
+        )
+        self.assertEqual(
+            set(tail),
+            {"blocks.1.weight", "final_layer.video_out.weight", "final_layer.adaln.weight"},
+        )
+
     def test_only_owned_parameters_are_allocated(self):
         blocks = build_stage_blocks(7, 2, 4, AffineBlock)
         self.assertEqual(sum(isinstance(block, MissingBlock) for block in blocks), 5)

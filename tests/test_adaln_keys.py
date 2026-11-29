@@ -215,6 +215,13 @@ class AdalnKeyTests(unittest.TestCase):
                 )
                 torch.testing.assert_close(output["unique_timesteps"], expected, rtol=0, atol=0)
                 torch.testing.assert_close(output["inverse_indices"], inverse, rtol=0, atol=0)
+                plan = branch.scalar_time_plan(**values)
+                prepared = branch.forward_kwargs(
+                    video_rows=torch.ones(2, 2), audio_rows=torch.ones(2, 2),
+                    time_plan=plan, **values,
+                )
+                for name in ("unique_timesteps", "inverse_indices", "x", "audio_x"):
+                    torch.testing.assert_close(prepared[name], output[name], rtol=0, atol=0)
                 # Editing remains on the general path and preserves exact per-row values.
                 edits = dict(
                     video_target_timesteps=torch.tensor([0.123]),

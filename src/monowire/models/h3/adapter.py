@@ -1,26 +1,62 @@
 """Native H3 request state and stage operations for continuous serving."""
 
+import asyncio
 from contextlib import nullcontext
+from functools import partial
+from uuid import uuid4
 
 import torch
 
-from ...channels import record_stream
+from ...channels import ready_event, record_stream
 from ...continuous import PreparedStep
 from ...memory import storage_bytes
+from ...residency import DataHandle
 from ...tensor_payload import SharedTensor, TensorParts
+from .input_preparation import InputPreparation
 from .io import CodecWorker
 from .packing import pack_requests, validate_block_kwargs
+
+
+class _StateAdmissionPending(BufferError):
+    def __init__(self, context, size):
+        super().__init__("Initial state is awaiting capacity before allocation")
+        self.context, self.size = context, size
 
 
 class H3RequestAdapter:
     """Own native request state only at ingress; reuse upstream Euler and VAE."""
 
     memory_pool = None
+    state_link = None
 
     def __init__(self, pipeline):
         self.pipeline = pipeline
         self.memory_pool = getattr(pipeline, "monowire_memory_pool", None)
         self.io = CodecWorker(pipeline.device)
+        self.state_link = getattr(pipeline, "monowire_state_link", None)
+        self.async_preparation = self.state_link is not None
+        # CodecWorker drains issued work before propagating task cancellation.
+        self.cancellable_admission = self.state_link is not None
+        self.admission_lock = asyncio.Lock()
+        self._memory_keys = {}
+
+    def poll(self):
+        if self.state_link is not None:
+            self.state_link.manager.poll()
+
+    def release_memory_lease(self, request_id, lease):
+        # Keep this mapping through failed admission, which may never return a
+        # state to the scheduler but can still own an unfinished migration.
+        key = self._memory_keys.pop(request_id, None)
+        if key is None:
+            self.memory_pool.release_after_compute(lease)
+        else:
+            self.state_link.manager.retire_request(
+                key, credit=lease, event=ready_event(self.pipeline.device))
+
+    def abort_waiters(self, error):
+        if self.state_link is not None:
+            self.state_link.manager.abort_waiters(error)
 
     def estimate_request_bytes(self, value):
         """Conservative token-scaled reservation, including one returned hidden.
@@ -115,7 +151,10 @@ class H3RequestAdapter:
             raise ValueError("Continuous H3 requires the original weights without request LoRA")
         state = StepRequestState(request_id=key, prompt=prompt, sampling=sampling)
         try:
-            state = await self.io.run(self.pipeline.prepare_encode, state)
+            if self.state_link is None:
+                state = await self.io.run(self.pipeline.prepare_encode, state)
+            else:
+                state = await self._encode_managed(state)
             # Codec allocations now enter the DiT compute stream. Retain their
             # storage even if a request fails before its queued GPU work ends.
             record_stream(state.latents)
@@ -124,6 +163,8 @@ class H3RequestAdapter:
             record_stream(vars(state.extra[native._STEP_BRANCH]))
             if state.extra[native._STEP_TRANSFORMER] is not self.pipeline.transformer:
                 raise ValueError("Continuous H3 requests must use the shared partition transformer")
+            if self.state_link is not None:
+                await self._register_managed(state, task)
             return state
         except BaseException:
             self.release(state)
@@ -138,6 +179,241 @@ class H3RequestAdapter:
         return PreparedStep(state.request_id, state.step_index, False, id(self.pipeline), state)
 
     def _prepare_step(self, state):
+        if self.state_link is None:
+            return self._prepare_native_step(state)
+        from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
+
+        if not self.ready_to_prepare(self.prepare(state)):
+            raise BufferError("Request data has not finished prefetching")
+        leases = state.extra["monowire_data_leases"]
+        self._bind_managed(state, leases[0].value, leases[1].value)
+        try:
+            prepared = self._prepare_native_step(state)
+            step = state.step_index
+            sigmas_v, sigmas_a = (state.extra[native._STEP_SIGMAS_VIDEO],
+                                  state.extra[native._STEP_SIGMAS_AUDIO])
+            schedule = native._minimax_h3_step_schedule(state)
+            key = state.extra["monowire_data_key"]
+            message = dict(key=key, step=step, context=prepared.payload["output_context"],
+                           adaln_key=prepared.payload["adaln_key"],
+                           final=step == len(sigmas_v) - 2,
+                           schedule={"video": (schedule["t_video"], sigmas_v[step], sigmas_v[step + 1]),
+                                     "audio": (schedule["t_audio"], sigmas_a[step], sigmas_a[step + 1])})
+            if storage_bytes(message["context"]) > state.extra["monowire_context_bytes"]:
+                raise ValueError("Output context exceeds its admission reservation")
+            if step == 0:
+                message.update(initial=leases[0].value, static=leases[1].value,
+                               backing_bytes=state.extra["monowire_backing_bytes"])
+            time_inputs = state.extra.pop("monowire_time_inputs", None)
+            if time_inputs is not None:
+                for lease in leases[2:]:
+                    self.state_link.manager.release_on_current_stream(lease)
+                time_inputs.retire()
+                leases = state.extra["monowire_data_leases"] = leases[:2]
+            prepared.payload.update(tail_state=message, state_route=(key, step),
+                                    data_leases=leases, state=state)
+            return prepared
+        finally:
+            self._unbind_managed(state)
+
+    async def _encode_managed(self, state):
+        """Only one admission holds codec context while awaiting state capacity.
+
+        The wait leaves the codec worker available for decodes that free space;
+        retries reuse the prepared context instead of repeating media encoding.
+        """
+        async with self.admission_lock:
+            context = None
+            while True:
+                self.state_link.manager.check_active()
+                try:
+                    return await self.io.run(partial(
+                        self.pipeline.prepare_encode, prepared_context=context,
+                        before_denoise=partial(self._reserve_initial_state, state)), state)
+                except _StateAdmissionPending as pending:
+                    context = pending.context
+                while True:
+                    try:
+                        self._reserve_initial_state(state, context)
+                        break
+                    except _StateAdmissionPending:
+                        # Ordinary backpressure has no shutdown deadline. Fatal
+                        # failure aborts the manager; cancellation stops this task.
+                        await asyncio.sleep(0.001)
+
+    def _reserve_initial_state(self, state, context):
+        """Nonblocking hook before native denoise-state construction."""
+        if "monowire_initial_reservation" in state.extra:
+            return
+
+        def rows(name):
+            value = context.get(name)
+            return 0 if value is None else value.shape[0]
+
+        video_cond, audio_cond = rows("visual_condition"), rows("audio_condition")
+        video_rows = context["latent_t"] * (context["latent_h"] // 2) * (context["latent_w"] // 2) + video_cond
+        audio_rows = context["audio_t"] * 2 + audio_cond
+        latent_bytes = 4 * (96 * video_rows + 32 * audio_rows)
+        # indices + anchor_indices partition the rows; row_map and bool mask
+        # each cover all rows. Anchors/locked audio use FP32, as native H3 does.
+        static_bytes = 17 * (video_rows + audio_rows) + 4 * (96 * video_cond + 32 * audio_cond)
+        locked = context.get("locked_audio_rows")
+        if locked is not None:
+            static_bytes += locked.untyped_storage().nbytes() // locked.element_size() * 4
+        # The supported non-editing path has at most five semantic time groups.
+        # Reserve all inverse/row indices, masks and FP32 timestep embeddings,
+        # including rows padded by the native packed-sequence builder (alignment 64).
+        used_rows = context["text_embeddings"].shape[0] + video_rows + audio_rows
+        seq_len = context.get("pad_seq_len") or ((used_rows + 63) // 64 * 64)
+        context_bytes = (8 * seq_len + 9 * (video_rows + audio_rows)
+                         + 5 * 4 * self.pipeline.transformer.arch.time_embed_dim)
+        # Two auxiliary generations cover release events from the preceding step.
+        input_bytes = 5 * (4 + 8 + 4 * self.pipeline.transformer.arch.time_embed_dim)
+        backing_bytes = 2 * latent_bytes + static_bytes + 2 * context_bytes + 2 * input_bytes
+        manager = self.state_link.manager
+        if 2 * latent_bytes + static_bytes + context_bytes + input_bytes > manager.limits["device"]:
+            raise ValueError("State GPU budget must fit update inputs, static state and output together")
+        if max(latent_bytes, static_bytes, context_bytes, input_bytes) > manager.pinned_limit:
+            raise ValueError("Host and pinned budgets must each fit one request dependency set")
+        size = latent_bytes + static_bytes
+        key = state.extra.setdefault("monowire_data_key", uuid4().hex)
+        if self.memory_pool is not None:
+            self._memory_keys[state.request_id] = key
+        if not manager.reserve_request(key, backing_bytes):
+            raise _StateAdmissionPending(context, size)
+        state.extra["monowire_backing_bytes"] = backing_bytes
+        state.extra["monowire_context_bytes"] = context_bytes
+        reservation = manager.reserve_output(size, request_id=key)
+        if reservation is None:
+            raise _StateAdmissionPending(context, size)
+        state.extra["monowire_initial_reservation"] = reservation
+
+    async def _register_managed(self, state, task):
+        from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
+
+        branch = state.extra[native._STEP_BRANCH]
+        c = (self.pipeline._extract_encoder_conditioning(state.prompt)
+             if not self.pipeline.load_text_encoder and not self.pipeline.load_vae_encoder else None)
+        extra = state.sampling.extra_args or {}
+        unsupported_conditions = c is not None and (
+            c.keyframe_frame_indices not in ((), (0,)) or bool(c.guide_blocks))
+        if c is None:
+            _, media = self.pipeline._extract_prompt(state.prompt)
+            images = media.get("image") if media else None
+            unsupported_conditions = (
+                isinstance(images, (tuple, list)) and len(images) > 1
+                or extra.get("keyframe_frame_indices") not in (None, (), [], [0], (0,)))
+        if (task not in {"t2va", "fl2va"} or state.extra.get(native._STEP_VIDEO_EDIT) is not None
+                or state.extra.get(native._STEP_AUDIO_EDIT) is not None
+                or unsupported_conditions or extra.get("latent_upscale")):
+            raise ValueError("Tail update supports plain T2VA/first-frame FL2VA only; use ingress")
+        key = state.extra["monowire_data_key"]
+        static = {}
+        for name, mask, anchor, locked in (
+            ("video", branch.update_mask, state.extra[native._STEP_COND_ANCHOR], None),
+            ("audio", branch.audio_update_mask, state.extra[native._STEP_AUDIO_ANCHOR],
+             branch.locked_audio_rows),
+        ):
+            if mask.device.type != "cpu":
+                raise ValueError("Tail row indices must be derived from CPU layout metadata")
+            indices = torch.nonzero(mask).flatten()
+            anchors = torch.nonzero(~mask).flatten()
+            mapping = torch.empty(mask.shape[0], dtype=torch.int64)
+            mapping[indices] = torch.arange(indices.numel())
+            mapping[anchors] = -torch.arange(1, anchors.numel() + 1)
+            static[name] = dict(indices=indices.to(self.pipeline.device),
+                                anchor_indices=anchors.to(self.pipeline.device),
+                                row_map=mapping.to(self.pipeline.device),
+                                mask=mask.to(self.pipeline.device), anchor=anchor, locked=locked)
+        manager = self.state_link.manager
+        latent_bytes = storage_bytes({"video": state.latents, "audio": state.extra[native._STEP_AUDIO_ROWS]})
+        static_bytes = storage_bytes(static)
+        if 2 * latent_bytes + static_bytes > manager.limits["device"]:
+            raise ValueError("State GPU budget must fit update inputs, static state and output together")
+        if max(latent_bytes, static_bytes) > min(manager.limits["host"], manager.pinned_limit):
+            raise ValueError("Host and pinned budgets must each fit one request dependency set")
+        event = torch.cuda.Event() if state.latents.is_cuda else None
+        if event is not None:
+            event.record()
+        values = {DataHandle(key, "latents"): {
+            "video": state.latents, "audio": state.extra[native._STEP_AUDIO_ROWS]},
+            DataHandle(key, "static"): static}
+        reservation = state.extra["monowire_initial_reservation"]
+        manager.register_many(values, ready=event, reservation=reservation)
+        state.extra.pop("monowire_initial_reservation")
+        state.extra["monowire_locked_audio"] = branch.locked_audio_rows is not None
+        self._unbind_managed(state)
+
+    def _bind_managed(self, state, latents, static):
+        from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
+        branch = state.extra[native._STEP_BRANCH]
+        state.latents, state.extra[native._STEP_AUDIO_ROWS] = latents["video"], latents["audio"]
+        branch.update_mask_dev = static["video"]["mask"]
+        branch.audio_update_mask_dev = static["audio"]["mask"]
+        branch.static_kwargs["update_mask"] = branch.update_mask_dev
+        branch.locked_audio_rows = static["audio"]["locked"]
+        state.extra[native._STEP_COND_ANCHOR] = static["video"]["anchor"]
+        state.extra[native._STEP_AUDIO_ANCHOR] = static["audio"]["anchor"]
+
+    def _unbind_managed(self, state):
+        from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
+        branch = state.extra[native._STEP_BRANCH]
+        state.latents = state.extra[native._STEP_AUDIO_ROWS] = None
+        state.extra[native._STEP_COND_ANCHOR] = state.extra[native._STEP_AUDIO_ANCHOR] = None
+        branch.update_mask_dev = branch.audio_update_mask_dev = branch.locked_audio_rows = None
+        branch.static_kwargs["update_mask"] = None
+
+    def ready_to_prepare(self, prepared):
+        if self.state_link is None or not hasattr(prepared.payload, "extra"):
+            return True
+        state = prepared.payload
+        if state.extra.get("monowire_data_leases"):
+            return True
+        manager, key = self.state_link.manager, state.extra["monowire_data_key"]
+        handles = {DataHandle(key, "latents"): state.step_index, DataHandle(key, "static"): 0}
+        inputs = self._ready_time_inputs(state)
+        if inputs is False:
+            return False
+        if inputs is not None:
+            handles.update(inputs.requirements)
+        acquired = manager.acquire_many(handles, output_bytes=manager.size(next(iter(handles))))
+        if acquired is None:
+            return False
+        leases, reservation = acquired
+        state.extra["monowire_data_leases"] = leases
+        state.extra["monowire_output_reservation"] = reservation
+        return True
+
+    def _ready_time_inputs(self, state):
+        """Advance input preparation without blocking the scheduling thread."""
+        from vllm_omni.diffusion.cache.exact_projection_cache import tensor_digest
+        from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
+
+        branch = state.extra[native._STEP_BRANCH]
+        transformer = state.extra[native._STEP_TRANSFORMER]
+        if not hasattr(branch, "scalar_time_plan") or not hasattr(transformer, "time_embedder"):
+            return None  # Lightweight/custom adapters without native timestep embedding.
+        inputs = state.extra.get("monowire_time_inputs")
+        if inputs is None:
+            schedule = native._minimax_h3_step_schedule(state)
+            plan = branch.scalar_time_plan(
+                **{name: schedule[name] for name in (
+                    "t_video", "t_audio", "imgvid_cond_timestep", "audio_ref_cond_timestep")},
+                locked_audio=state.extra["monowire_locked_audio"],
+            )
+            inputs = InputPreparation(
+                self.state_link.manager, state.extra["monowire_data_key"], state.step_index,
+                plan, 5 * 4 * transformer.arch.time_embed_dim,
+            )
+            state.extra["monowire_time_inputs"] = inputs
+        cache = transformer.adaln_cache
+        digest = tensor_digest if cache is not None and cache.max_bytes else None
+        with self.memory_pool.workspace() if self.memory_pool else nullcontext():
+            if not inputs.ready(transformer.time_embedder, digest):
+                return False
+        return inputs
+
+    def _prepare_native_step(self, state):
         from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
 
         transformer = state.extra[native._STEP_TRANSFORMER]
@@ -159,7 +435,12 @@ class H3RequestAdapter:
             schedule["audio_ref_cond_timestep"],
             sigma=schedule["sigma_audio"],
         )
+        time_inputs = state.extra.get("monowire_time_inputs")
+        time_options = {}
+        if time_inputs is not None:
+            time_options["time_plan"] = state.extra["monowire_data_leases"][2].value
         inputs = branch.forward_kwargs(
+            **time_options,
             video_rows=video_rows,
             audio_rows=audio_rows,
             t_video=schedule["t_video"],
@@ -169,6 +450,9 @@ class H3RequestAdapter:
             video_target_timesteps=video_times,
             audio_target_timesteps=audio_times,
         )
+        if time_inputs is not None:
+            inputs["prepared_time_embedding"] = (
+                state.extra["monowire_data_leases"][3].value, time_inputs.content_key)
         block_inputs = transformer.prepare_transformer_forward(**inputs)
         prepared = prepare_transformer_step(
             transformer,
@@ -191,6 +475,21 @@ class H3RequestAdapter:
 
     def _commit(self, state, prepared, output):
         from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
+
+        if self.state_link is not None:
+            key = state.extra["monowire_data_key"]
+            if (output.get("kind") != "tail_update" or output["key"] != key
+                    or output["step"] != state.step_index or output["version"] != state.step_index + 1):
+                raise ValueError("Stale or mismatched tail completion")
+            self.state_link.manager.publish(
+                DataHandle(key, "latents"), {"video": output["video"], "audio": output["audio"]},
+                previous_version=state.step_index, version=state.step_index + 1,
+                ready=ready_event(self.pipeline.device),
+                reservation=state.extra.pop("monowire_output_reservation"))
+            state.step_index += 1
+            for name in (native._STEP_VIDEO_SOLVER, native._STEP_AUDIO_SOLVER):
+                state.extra[name].step_index = state.step_index
+            return
 
         payload = prepared.payload
         transformer = payload["transformer"]
@@ -230,7 +529,24 @@ class H3RequestAdapter:
         return state.denoise_completed
 
     async def finish(self, state):
-        output = await self.io.run(self.pipeline.post_decode, state)
+        leases = []
+        if self.state_link is not None:
+            import asyncio
+            key = state.extra["monowire_data_key"]
+            manager = self.state_link.manager
+            handles = {DataHandle(key, "latents"): state.step_index, DataHandle(key, "static"): 0}
+            while (acquired := manager.acquire_many(handles)) is None:
+                await asyncio.sleep(0.001)
+            leases, empty_reservation = acquired
+            manager.discard_output(empty_reservation)
+            self._bind_managed(state, leases[0].value, leases[1].value)
+        try:
+            output = await self.io.run(self.pipeline.post_decode, state)
+        finally:
+            if self.state_link is not None:
+                self._unbind_managed(state)
+                for lease in leases:
+                    self.state_link.manager.release_on_current_stream(lease)
         record_stream(output)
         if getattr(output, "to_cpu", False):
             from .phase_utils import cpu_tree
@@ -244,6 +560,19 @@ class H3RequestAdapter:
     def release(self, state):
         from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
 
+        if self.state_link is not None:
+            initial = state.extra.pop("monowire_initial_reservation", None)
+            if initial is not None:
+                self.state_link.manager.discard_output(initial, ready=ready_event(self.pipeline.device))
+        if self.state_link is not None and "monowire_data_key" in state.extra:
+            manager = self.state_link.manager
+            for lease in state.extra.pop("monowire_data_leases", []):
+                if not lease.closed:
+                    manager.release_on_current_stream(lease)
+            reservation = state.extra.pop("monowire_output_reservation", None)
+            if reservation is not None:
+                manager.discard_output(reservation)
+            self.state_link.retire(state.extra["monowire_data_key"])
         transformer = state.extra.get(native._STEP_TRANSFORMER)
         if transformer is not None:
             transformer.request_cache.entries.pop(state.request_id, None)
@@ -411,10 +740,17 @@ class H3StageAdapter:
             }
             for item, hidden in zip(prepared, outputs, strict=True)
         ]
-        for item in prepared:
+        for index, item in enumerate(prepared):
+            if "tail_state" in item.payload:
+                exported[index].update(tail_state=item.payload.pop("tail_state"),
+                                       state_route=item.payload["state_route"],
+                                       data_leases=item.payload.pop("data_leases"))
+                item.payload["state"].extra.pop("monowire_data_leases", None)
             if item.payload["entry"] is None:
                 # Transport owns the packet. Only cached misses need an anchor.
                 del item.payload["hidden"]
+            if "state_route" in item.payload:
+                item.payload = {"state_route": item.payload["state_route"]}
         return exported
 
     def combine_requests(self, items):

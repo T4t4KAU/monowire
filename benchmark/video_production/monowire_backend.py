@@ -190,6 +190,8 @@ def run(rows, options, observer):
                 if owned:
                     del decoder
 
+    from monowire.update_config import update_options
+
     engine = ExperimentEngine(
         options.model,
         pp_size=options.world_size,
@@ -198,6 +200,7 @@ def run(rows, options, observer):
             microbatch_size=options.monowire_batch,
             downstream_batch_size=options.monowire_batch,
             queue_policy=options.queue_policy,
+            **update_options(options),
         ),
         cache=CacheConfig(policy="none"),
         topology=PipelineTopology(tuple(options.layers), receive_prefetch=options.receive_prefetch),

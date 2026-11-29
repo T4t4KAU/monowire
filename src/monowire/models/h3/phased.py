@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import torch
@@ -165,6 +165,7 @@ class PhasedH3Engine:
             cache_config={
                 "monowire": asdict(self.cache),
                 "monowire_topology": asdict(self.topology) if self.topology else None,
+                "monowire_update_location": self.config.update_location,
             },
         )
         self.worker = DiffusionWorker(
@@ -853,7 +854,15 @@ class PhasedH3Engine:
         self.running = True
         self.phase_events = []
         self.timeline_events = []
+        requested_config = self.config
         try:
+            if (self._request_mode(sampling_params)
+                    and getattr(self.config, "update_location", "ingress") == "tail"):
+                # RequestPipeline projects at ingress. Select the matching model
+                # partition before creating/loading any worker for this job.
+                self.config = replace(self.config, update_location="ingress", update_kernel="reference")
+                self._mark("update_fallback", requested_location="tail", effective_location="ingress",
+                           reason="native_request_mode")
             self._make_worker()
             self._mark("phase_parallel", configuration=asdict(self.phase_parallel))
             # H3Runtime's context only needs the worker; no DiT is constructed here.
@@ -905,6 +914,7 @@ class PhasedH3Engine:
                     or []
                 )
         finally:
+            self.config = requested_config
             self.running = False
             for group in reversed(self._encoder_groups):
                 dist.destroy_process_group(group)

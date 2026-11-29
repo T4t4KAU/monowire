@@ -126,6 +126,17 @@ def instrument(observer, *, monowire=False):
 
                     stack.enter_context(patch.object(owner, method, traced))
 
+                from vllm_omni.diffusion.models.minimax_h3.denoise_loop import (
+                    MiniMaxH3DenoiseBranch,
+                )
+
+                from monowire.models.h3.input_preparation import InputPreparation
+
+                trace_call(H3RequestAdapter, "_ready_time_inputs", "prepare/time_readiness")
+                trace_call(InputPreparation, "ready", "prepare/time_inputs")
+                trace_call(MiniMaxH3DenoiseBranch, "forward_kwargs", "prepare/forward_kwargs")
+                trace_call(MiniMaxH3DiTModel, "prepare_transformer_forward", "prepare/transformer")
+                trace_call(MiniMaxH3DiTModel, "_embed", "prepare/embed")
                 trace_call(H3RequestAdapter, "_commit", "commit/request_update")
                 trace_call(
                     MiniMaxH3DiTModel,
@@ -134,6 +145,12 @@ def instrument(observer, *, monowire=False):
                 )
                 trace_call(solver, "_require_finite_tensor", "commit/finite_check")
                 trace_call(solver, "_validate_unit_timestep", "commit/timestep_check")
+                from monowire.models.h3 import tail
+                from monowire.residency import RequestDataManager
+
+                trace_call(tail, "update_latents", "tail/latent_update")
+                trace_call(tail, "check_status", "tail/status_check")
+                trace_call(RequestDataManager, "_copy", "state/transfer")
 
                 from monowire.channels import BufferedSender, InFlightQueue, TensorChannel
                 from monowire.transport import _StageService

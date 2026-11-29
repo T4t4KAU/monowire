@@ -201,6 +201,7 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "audio_x",
         "img_position_ids",
         "unique_timesteps",
+        "prepared_time_embedding",
         "inverse_indices",
         "update_mask",
         "update_audio_mask",
@@ -1289,6 +1290,7 @@ class MiniMaxH3DiTModel(nn.Module):
         diffusers_weights: bool | None = None,
         attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
         load_io_modules: bool = True,
+        load_output_modules: bool | None = None,
     ) -> None:
         super().__init__()
         tf_config = od_config.tf_model_config
@@ -1409,6 +1411,7 @@ class MiniMaxH3DiTModel(nn.Module):
         if load_io_modules:
             self.sp_prepare = MiniMaxH3SPPrepare()
             self.local_sp_prepare = MiniMaxH3SPPrepare()
+        if load_io_modules if load_output_modules is None else load_output_modules:
             self.sp_gather = MiniMaxH3SPGather()
             self.final_layer = MiniMaxH3FinalLayer(
                 arch,
@@ -1687,6 +1690,7 @@ class MiniMaxH3DiTModel(nn.Module):
         device: torch.device,
         local_span: tuple[int, int],
         num_requests: int = 1,
+        prepared_time_embedding: tuple[torch.Tensor, Any] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build this rank's packed multimodal embedding rows.
 
@@ -1698,11 +1702,21 @@ class MiniMaxH3DiTModel(nn.Module):
         value from ``packed_seq_params["num_requests"]``.
         """
         cache = getattr(self, "adaln_cache", None)
-        t_emb = (
-            cache.embed_timesteps(self.time_embedder, unique_timesteps, device)
-            if cache is not None
-            else self.time_embedder(unique_timesteps.to(device))
-        )
+        if prepared_time_embedding is not None:
+            t_emb, content_key = prepared_time_embedding
+            if t_emb.device != device or t_emb.shape != (unique_timesteps.numel(), self.arch.time_embed_dim):
+                raise ValueError("Prepared timestep embedding has the wrong shape or device")
+            # Forward/feedback queues own their context independently of the
+            # managed preparation replica, which may be evicted after this use.
+            t_emb = t_emb.clone()
+            if cache is not None:
+                cache.prepare_from_key(t_emb, content_key)
+        else:
+            t_emb = (
+                cache.embed_timesteps(self.time_embedder, unique_timesteps, device)
+                if cache is not None
+                else self.time_embedder(unique_timesteps.to(device))
+            )
         local_len = local_span[1]
         img_global_pos, audio_global_pos, img_local_pos, audio_local_pos, text_local_pos, text_local_indices = (
             self._embed_row_indices(
@@ -1846,6 +1860,7 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_x=audio_x,
             text_embeddings_selected=text_selected,
             unique_timesteps=unique_timesteps.view(-1),
+            prepared_time_embedding=kwargs.get("prepared_time_embedding"),
             img_pos=img_pos.to(device),
             audio_pos=audio_pos.to(device),
             text_pos=text_pos.to(device),

@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 from benchmark.execution_dynamics.runtime_support import stop_process_group, termination_requests
+from monowire.update_config import add_update_arguments
 
 from .workload import build_workload, validate_workload, workload_summary
 
@@ -139,6 +140,7 @@ def parser():
     prepare.add_argument("--steps", type=int, default=20)
     prepare.add_argument("--frames", nargs=3, type=int, default=[124, 175, 243])
     launch = sub.add_parser("run")
+    add_update_arguments(launch)
     launch.add_argument("--workload", type=Path, required=True)
     launch.add_argument("--output", type=Path, required=True)
     launch.add_argument("--model", type=Path, required=True)
@@ -220,6 +222,14 @@ def main():
     if args.limit < 0 or args.capture_skip < 0 or args.sample_interval <= 0 or args.timeout <= 0:
         cli.error("Invalid limit, sampling interval, timeout or capture skip")
     if args.backend in {"monowire", "both"}:
+        from monowire.continuous import ContinuousConfig
+        from monowire.update_config import update_options
+
+        try:
+            ContinuousConfig(args.active, args.monowire_batch, args.monowire_batch,
+                             **update_options(args))
+        except ValueError as error:
+            cli.error(str(error))
         if len(args.layers) != args.world_size or sum(args.layers) != 50 or min(args.layers) < 1:
             cli.error("MonoWire requires a positive 50-layer partition over all workers")
         if args.monowire_batch > args.active:

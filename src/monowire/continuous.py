@@ -22,9 +22,30 @@ class ContinuousConfig:
     prefix_buffer_batches: int = field(default=2, kw_only=True)
     memory_limits: MemoryLimits | DeviceMemoryLimits | None = field(default=None, kw_only=True)
     host_pending_limit: int | None = field(default=128, kw_only=True)
-    queue_policy: str = field(default="auto", kw_only=True)
+    queue_policy: str | None = field(default=None, kw_only=True)
+    update_location: str = field(default="ingress", kw_only=True)
+    update_kernel: str = field(default="reference", kw_only=True)
+    state_gpu_bytes: int | None = field(default=None, kw_only=True)
+    state_cpu_bytes: int | None = field(default=None, kw_only=True)
+    state_pinned_bytes: int | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
+        # Omitted policy is count unless a legacy caller explicitly supplied
+        # memory_limits. Materialize the choice in configs and manifests.
+        if self.queue_policy is None:
+            object.__setattr__(self, "queue_policy", self.resolved_queue_policy)
+        if self.update_location not in {"ingress", "tail"}:
+            raise ValueError("update_location must be ingress or tail")
+        if self.update_kernel not in {"reference", "fused"}:
+            raise ValueError("update_kernel must be reference or fused")
+        if self.update_location == "ingress" and self.update_kernel != "reference":
+            raise ValueError("Fused updates currently require update_location=tail")
+        if self.update_location == "tail":
+            for name in ("state_gpu_bytes", "state_cpu_bytes", "state_pinned_bytes"):
+                if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
+                    raise ValueError(f"Tail update requires an explicit positive {name}")
+            if self.microbatch_size != 1 or self.downstream_batch_size != 1:
+                raise ValueError("Initial tail update requires physical BS1")
         # Keep the historical count path as the default. Explicit policies
         # select the existing implementations, without changing transport mode.
         if self.queue_policy not in ("auto", "count", "bytes", "ring", "pool"):
@@ -161,6 +182,10 @@ class ContinuousScheduler:
         if request.future.cancelled() and self.pending.get(request.key) is request:
             del self.pending[request.key]
             self._release(request)
+        elif request.future.cancelled() and getattr(self.adapter, "cancellable_admission", False):
+            for task, (owner, phase) in self.io_tasks.items():
+                if owner is request and phase == "admit":
+                    task.cancel()
         self.wakeup.set()
 
     def _event(self, name, **values):
@@ -203,8 +228,16 @@ class ContinuousScheduler:
         except Exception as exc:
             error = error or exc
         if getattr(request, "memory_lease", None) is not None:
-            self.memory_pool.release_after_compute(request.memory_lease)
+            lease = request.memory_lease
             request.memory_lease = None
+            try:
+                release = getattr(self.adapter, "release_memory_lease", None)
+                if release is None:
+                    self.memory_pool.release_after_compute(lease)
+                else:
+                    release(request.key, lease)
+            except Exception as exc:
+                error = error or exc
         self.active.pop(request.key, None)
         self.resident_bytes -= request.reserved_bytes
         request.reserved_bytes = 0
@@ -233,6 +266,23 @@ class ContinuousScheduler:
         self._event("prefix_ready", request_id=request.key, step=prepared.step)
 
     def _can_prepare(self):
+        # Cancellation retires its claim even if the dependency can never become
+        # ready. Do not put cleanup behind the prefetch/capacity gate.
+        for compatibility, bucket in list(self.ingress.items()):
+            kept = deque()
+            for request, prepared in bucket:
+                if request.future.cancelled():
+                    self._release(request)
+                else:
+                    kept.append((request, prepared))
+            if kept:
+                self.ingress[compatibility] = kept
+            else:
+                del self.ingress[compatibility]
+        ready = getattr(self.adapter, "ready_to_prepare", None)
+        if ready is not None and not any(ready(prepared) for bucket in self.ingress.values()
+                                         for _, prepared in bucket):
+            return False
         limits = self.config.memory_limits
         if self.memory_pool is not None:
             # No queue partition: already admitted request state covers preparation.
@@ -260,7 +310,7 @@ class ContinuousScheduler:
         """Run one ingress batch, then let dispatched work advance before the next."""
         if not self._can_prepare():
             return
-        while self.ingress:
+        for _ in range(len(self.ingress)):
             compatibility, bucket = self.ingress.popitem(last=False)
             if isinstance(self.config.memory_limits, MemoryLimits):
                 ready_bytes = sum(
@@ -311,8 +361,14 @@ class ContinuousScheduler:
     def _take_batch(self, bucket):
         """Take a FIFO batch, releasing canceled requests without consuming a slot."""
         members = []
-        while bucket and len(members) < self.config.microbatch_size:
+        candidates = len(bucket)
+        while bucket and len(members) < self.config.microbatch_size and candidates:
+            candidates -= 1
             request, prepared = bucket[0]
+            ready = getattr(self.adapter, "ready_to_prepare", None)
+            if not request.future.cancelled() and ready is not None and not ready(prepared):
+                bucket.rotate(-1)
+                continue
             accepts = getattr(self.adapter, "accepts_batch", None)
             if (
                 not request.future.cancelled()
@@ -402,6 +458,10 @@ class ContinuousScheduler:
                     self._prepare(request)
                 else:
                     self._release(request, result=result)
+            except asyncio.CancelledError:
+                if not request.future.cancelled():
+                    raise
+                self._release(request)
             except Exception as exc:
                 self._release(request, exc)
 
@@ -415,7 +475,7 @@ class ContinuousScheduler:
                     continue
                 try:
                     if (
-                        self.config.memory_limits is not None
+                        (self.config.memory_limits is not None or self.config.update_location == "tail")
                         and not self.executor.can_submit_prepared([p for _, p in members])
                     ):
                         bucket.extendleft(reversed(members))
@@ -461,6 +521,9 @@ class ContinuousScheduler:
                     self._release(request)
                     continue
                 self.adapter.commit(request.state, prepared, output)
+                if isinstance(output, dict) and output.get("kind") == "tail_update":
+                    self._event("tail_update_completed", request_id=request.key,
+                                step=prepared.step, **output.get("metrics", {}))
                 if getattr(request, "memory_lease", None) is not None:
                     request.memory_lease.update(self.adapter.resident_payload(request.state))
                 if self.config.memory_limits is not None:
@@ -479,7 +542,7 @@ class ContinuousScheduler:
         return bool(self.pending or self.active or self.tasks or self.io_tasks)
 
     def _can_dispatch(self):
-        if self.config.memory_limits is None:
+        if self.config.memory_limits is None and self.config.update_location != "tail":
             return bool(self.ready) and self.executor.can_submit
         return any(
             bucket and self.executor.can_submit_prepared([bucket[0][1]])
@@ -511,6 +574,9 @@ class ContinuousScheduler:
                 self.wakeup.clear()
                 if self._executor_failure.done():
                     raise self._executor_failure.result()
+                poll = getattr(self.adapter, "poll", None)
+                if poll is not None:
+                    poll()
                 self._complete_io()
                 self._complete()
                 self._admit()
@@ -527,7 +593,7 @@ class ContinuousScheduler:
                 ):
                     await asyncio.sleep(0)
                 else:
-                    if self.memory_pool is None:
+                    if self.memory_pool is None and not getattr(self.adapter, "async_preparation", False):
                         await self.wakeup.wait()
                     else:
                         # CUDA completion/external releases need not emit a scheduler event.
@@ -546,6 +612,9 @@ class ContinuousScheduler:
         # Notify the owner before draining: its source finalizer may release
         # resources needed by outstanding I/O. Task completion is too late.
         self.failure_signal.set_result(error)
+        abort = getattr(self.adapter, "abort_waiters", None)
+        if abort is not None:
+            abort(error)
         # Cancellation cannot stop CUDA work or a worker thread. Drain before
         # releasing storage, including admissions completed during shutdown.
         try:

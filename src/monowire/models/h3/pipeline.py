@@ -36,8 +36,14 @@ class MonoWireH3Transformer(MiniMaxH3DiTModel):
         self.topology = PipelineTopology(**topology) if topology is not None else None
         replicas = self.topology.ingress_replicas if self.topology is not None else 1
         self.is_ingress = self.pp_group.rank_in_group < replicas
+        self.tail_update = getattr(od_config.cache_config, "monowire_update_location", "ingress") == "tail"
+        self.is_output = (
+            self.pp_group.rank_in_group == self.pp_group.world_size - 1
+            if self.tail_update else self.is_ingress
+        )
         super().__init__(
-            od_config, quant_config=quant_config, load_io_modules=self.is_ingress, **kwargs
+            od_config, quant_config=quant_config, load_io_modules=self.is_ingress,
+            load_output_modules=self.is_output, **kwargs
         )
         options = od_config.cache_config.monowire
         config = CacheConfig(**options)
@@ -85,8 +91,18 @@ class MonoWireH3Transformer(MiniMaxH3DiTModel):
         raise RuntimeError("Use the continuous H3 request adapter to execute pipeline stages")
 
     def load_weights(self, weights):
+        output_predicate = None
+        if self.tail_update and self._diffusers_weights:
+            from vllm_omni.diffusion.models.minimax_h3.fasth3 import _resolve_native_target
+
+            def output_predicate(name):
+                target = _resolve_native_target(name.rpartition(".")[0])
+                return target is not None and target[0].startswith("final_layer.")
+
         return super().load_weights(
-            local_weights(weights, self.start_layer, self.end_layer, include_io=self.is_ingress)
+            local_weights(weights, self.start_layer, self.end_layer,
+                          include_io=self.is_ingress, include_output=self.is_output,
+                          output_predicate=output_predicate)
         )
 
 

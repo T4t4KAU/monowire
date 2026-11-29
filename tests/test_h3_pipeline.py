@@ -33,22 +33,24 @@ class H3PipelineTests(unittest.TestCase):
         cls.pipeline_class = MonoWireH3Pipeline
         cls.transformer_class = MonoWireH3Transformer
 
-    def build_tiny_transformer(self, rank=None):
+    def build_tiny_transformer(self, rank=None, *, tail=False):
         from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as native
 
         config = SimpleNamespace(
             tf_model_config={"num_layers": 4},
             parallel_config=SimpleNamespace(ulysses_degree=1, use_hsdp=False),
             cache_config=SimpleNamespace(
-                monowire_topology={"stage_layers": (2, 2), "ingress_replicas": 2},
+                monowire_topology=({"stage_layers": (1, 1, 2), "ingress_replicas": 1}
+                                  if tail else {"stage_layers": (2, 2), "ingress_replicas": 2}),
                 monowire=asdict(CacheConfig()),
+                monowire_update_location="tail" if tail else "ingress",
                 minimax_h3_adaln_offload=False,
             ),
             max_num_seqs=8,
         )
 
         def io_module(*args, **kwargs):
-            if rank == 2:
+            if rank == 2 and not (tail and kwargs.get("prefix") == "final_layer"):
                 raise AssertionError("Suffix allocated an ingress-only module")
             return torch.nn.Linear(2, 2)
 
@@ -77,6 +79,16 @@ class H3PipelineTests(unittest.TestCase):
                 stack.enter_context(patch.object(native, name, side_effect=io_module))
             cls = native.MiniMaxH3DiTModel if rank is None else self.transformer_class
             return cls(config)
+
+    def test_tail_constructs_only_output_head_and_loads_complete_shard(self):
+        full = self.build_tiny_transformer()
+        checkpoint = [(key, value.clone()) for key, value in full.state_dict().items()]
+        for rank in range(3):
+            model = self.build_tiny_transformer(rank, tail=True)
+            self.assertEqual(hasattr(model, "video_patch_proj"), rank == 0)
+            self.assertEqual(hasattr(model, "final_layer"), rank == 2)
+            loaded = model.load_weights(checkpoint)
+            self.assertEqual(loaded, set(model.state_dict()))
 
     def test_only_ingress_constructs_io_and_loads_its_checkpoint_parameters(self):
         full = self.build_tiny_transformer()

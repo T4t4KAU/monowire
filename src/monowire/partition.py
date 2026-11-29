@@ -27,7 +27,8 @@ def build_stage_blocks(
 
 
 def local_weights(
-    weights: Iterable[tuple[str, torch.Tensor]], start: int, end: int, *, include_io: bool
+    weights: Iterable[tuple[str, torch.Tensor]], start: int, end: int, *, include_io: bool,
+    include_output: bool | None = None, output_predicate=None,
 ):
     """Keep local H3 blocks; only request owners load input/output components."""
     for name, value in weights:
@@ -36,6 +37,9 @@ def local_weights(
             if len(parts) < 3 or not parts[1].isdigit():
                 raise ValueError(f"Malformed H3 block weight: {name}")
             if not start <= int(parts[1]) < end:
+                continue
+        elif (output_predicate(name) if output_predicate is not None else parts[0] == "final_layer"):
+            if not (include_io if include_output is None else include_output):
                 continue
         elif not include_io:
             continue

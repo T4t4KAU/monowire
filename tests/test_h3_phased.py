@@ -100,6 +100,51 @@ def rolling_encoder_worker(rank, store, count, drained, first_received, tail_loa
 
 
 class PhaseTests(unittest.TestCase):
+    def test_tail_request_mode_falls_back_before_loading_and_restores_next_job(self):
+        from unittest.mock import Mock
+
+        from monowire.continuous import ContinuousConfig
+
+        config = ContinuousConfig(4, 1, 1, update_location="tail", update_kernel="fused",
+                                  state_gpu_bytes=4096, state_cpu_bytes=8192, state_pinned_bytes=4096)
+        engine = PhasedH3Engine("FL2VA", pp_size=2, config=config, cache=None, topology=None,
+                               encoder_stage_layers=None, trust_remote_code=False)
+        engine.rank = 0
+        engine.cpu_group = None
+        loaded = []
+
+        def initialize():
+            loaded.append(engine.config)
+            engine.worker = Mock()
+
+        engine._make_worker = initialize
+        engine._leader = lambda operation: operation()
+        engine._prepare = lambda *args: (["media"], [(torch.ones(3), {})], ["tags"])
+        engine._generate_request_mode = Mock(return_value=["multi-pass"])
+        engine._encode_text = lambda *args: ["hidden"]
+        engine._media_phase = lambda *args: ["encoded"]
+        engine._denoise = lambda *args: ["latents"]
+        engine._decode_phase = lambda *args: ["decoded"]
+        engine._finish_dit = lambda operation: operation()
+        engine._phase = lambda name, operation: operation()
+        with (patch("monowire.models.h3.phased.H3Runtime.context", return_value=nullcontext()),
+              patch("monowire.models.h3.phased.dist.broadcast_object_list")):
+            for extra in ({"latent_refine": True}, {"latent_upscale": "2x"},
+                          {"continuation_prompts": ["next"]}, {"long_video": True},
+                          {"long_video_mode": "continuation"}):
+                self.assertEqual(engine.generate(["prompt"], SimpleNamespace(extra_args=extra)), ["multi-pass"])
+                self.assertEqual((loaded[-1].update_location, loaded[-1].update_kernel), ("ingress", "reference"))
+                self.assertEqual(loaded[-1].queue_policy, "count")
+                self.assertIs(engine.config, config)
+                self.assertEqual(engine.timeline_events[0]["event"], "update_fallback")
+            engine._generate_request_mode.side_effect = RuntimeError("multi-pass failed")
+            with self.assertRaisesRegex(RuntimeError, "multi-pass failed"):
+                engine.generate(["prompt"], SimpleNamespace(extra_args={"latent_refine": True}))
+            self.assertIs(engine.config, config)
+            self.assertEqual(engine.generate(["prompt"], SimpleNamespace(extra_args={})), ["decoded"])
+            self.assertIs(loaded[-1], config)
+            self.assertEqual((loaded[-1].update_location, loaded[-1].update_kernel), ("tail", "fused"))
+
     def test_overlap_requires_multi_stage_qwen_pipeline(self):
         options = dict(
             config=SimpleNamespace(),

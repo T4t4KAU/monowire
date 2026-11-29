@@ -1,5 +1,6 @@
 """Compose the H3 adapter with the generic continuous engine."""
 
+import importlib.util
 import os
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
@@ -21,7 +22,14 @@ class H3Runtime:
     def __init__(self, worker, config, *, channels=None):
         self.worker = worker
         self.config = config
+        if config.update_location == "tail":
+            if config.memory_limits is not None and not isinstance(config.memory_limits, DeviceMemoryLimits):
+                raise ValueError("Tail update supports count or shared device-pool accounting")
         self.pipeline = worker.model_runner.pipeline
+        if config.update_location == "tail" and config.update_kernel == "fused":
+            if (torch.device(self.pipeline.device).type != "cuda"
+                    or importlib.util.find_spec("triton") is None):
+                raise ValueError("Fused tail updates require a CUDA runtime with Triton installed")
         self.stage = H3StageAdapter(self.pipeline.transformer)
         limits = config.memory_limits
         adaln_cache = self.stage.transformer.adaln_cache
@@ -32,6 +40,11 @@ class H3Runtime:
         self.stage.transformer.to(self.pipeline.device)
         self.rank = self.stage.group.rank_in_group
         self.topology = self.stage.transformer.topology
+        if config.update_location == "tail" and (
+            self.topology.ingress_replicas != 1 or self.topology.world_size < 2
+            or self.stage.transformer.request_cache.config.policy != "none"
+        ):
+            raise ValueError("Tail update requires PP>=2, one ingress and cache policy none")
         self.memory_pool = None
         if limits is not None:
             local_errors = []
@@ -90,6 +103,22 @@ class H3Runtime:
             )
         )
         self.on_stage_event = None
+        self.state_channels = None
+        self.state_link = None
+        if config.update_location == "tail":
+            from .tail import TailIngress, TailUpdates, create_state_channels
+
+            self.state_channels = create_state_channels(
+                self.topology, self.pipeline.device, config, pool=self.memory_pool)
+            last = self.topology.world_size - 1
+            if self.rank == 0:
+                self.state_link = TailIngress(self.state_channels[0, last], config, self.pipeline.device)
+                self.stage.state_link = self.state_link
+                self.pipeline.monowire_state_link = self.state_link
+            elif self.rank == last:
+                self.stage.tail_updates = TailUpdates(self.stage.transformer,
+                                                      self.state_channels[0, last], config,
+                                                      pool=self.memory_pool)
         if limits is not None:
             for channel in self.channels.values():
                 channel.dictionary.max_bytes = limits.dictionary_bytes
@@ -126,15 +155,28 @@ class H3Runtime:
         )
 
     def close(self, *, shutdown_worker=True):
-        try:
-            if self.channels is not None:
-                close_channels(self.channels)
-        finally:
-            if self.memory_pool is not None:
-                self.memory_pool.drain()
-            self.channels = None
-            if shutdown_worker:
-                self.worker.shutdown()
+        errors = []
+
+        def attempt(operation, *args):
+            try:
+                operation(*args)
+            except Exception as error:
+                errors.append(error)
+
+        if self.state_link is not None:
+            attempt(self.state_link.close)
+            self.state_link = None
+        for name in ("state_channels", "channels"):
+            channels = getattr(self, name)
+            if channels is not None:
+                attempt(close_channels, channels)
+                setattr(self, name, None)
+        if self.memory_pool is not None:
+            attempt(self.memory_pool.drain)
+        if shutdown_worker:
+            attempt(self.worker.shutdown)
+        if errors:
+            raise ExceptionGroup("H3 runtime cleanup failed", errors)
 
 
 def create_continuous_engine(
@@ -183,6 +225,7 @@ def create_continuous_engine(
         cache_config={
             "monowire": asdict(cache),
             "monowire_topology": asdict(topology) if topology is not None else None,
+            "monowire_update_location": config.update_location,
         },
     )
     worker = DiffusionWorker(

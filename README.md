@@ -373,9 +373,10 @@ config = ContinuousConfig(
 All three keep asynchronous transport and Active as separate settings. Policy
 changes require draining and recreating the engine; live buffer ownership cannot
 be switched in place. Conflicting policy and memory-limit settings raise an error.
-The default `queue_policy="auto"` preserves existing callers: no limits selects
-`count`, `DeviceMemoryLimits` selects its buffer strategy, and `MemoryLimits`
-selects the older `bytes` policy. `config.resolved_queue_policy` reports the actual
+Omitting `queue_policy` selects `count` without memory limits. Legacy callers
+supplying `DeviceMemoryLimits` select its buffer strategy, and `MemoryLimits`
+selects the older `bytes` policy; explicit `queue_policy="auto"` also preserves
+this selection. `config.resolved_queue_policy` reports the actual
 selection. Paired 8-GPU RTX 4090 tests with 8 requests and 2 denoising steps
 (384p, 243-frame first-frame I2V, BS1) produced identical output hashes and
 completed in 46.12 s for count, 46.29 s for pool, and 46.26 s for ring. This
@@ -460,3 +461,142 @@ Ring slot starts also satisfy each packet's dtype alignment when a smaller
 slot. During shutdown, queued packets retire while receivers drain, including
 racing arrivals; storage still waits for its CUDA last-use event before reuse.
 Waiting for completion does not hold the shared capacity ledger lock.
+
+### Experimental tail updates and request-state residency
+
+The default remains `update_location="ingress"`, `update_kernel="reference"`.
+The task queue defaults to `count`, including when tail updates are enabled.
+`--queue-policy ring|pool` is an explicit opt-in; supplying legacy memory limits
+without a queue policy continues to select their corresponding policy.
+The opt-in tail path places the output head and both Euler updates on the final
+rank, returning updated video/audio latents instead of hidden states. Layer
+placement is unchanged; use `[6,7,7,6,6,6,6,6]` for the current eight-rank case.
+CPU computation and AMX are not implemented in this version.
+
+Both `monowire` and `benchmark.video_production.run run` accept:
+
+```text
+--update-location tail --update-kernel fused
+--state-gpu-bytes 1073741824
+--state-cpu-bytes 8589934592
+--state-pinned-bytes 268435456
+```
+
+These are example byte budgets, not a measured recommendation. Supply all three
+explicitly. Use physical BS1 (`--microbatch-size 1 --downstream-batch-size 1`
+for the CLI, `--monowire-batch 1` for the benchmark), one ingress, Euler and cache
+policy `none`. The supported request lane is plain T2VA/first-frame FL2VA without
+editing, guides or upscaling. Phased native multi-pass jobs (refinement,
+upscaling and continuation) select `ingress/reference` before worker/model
+loading and record an `update_fallback` timeline event. This is scoped to that
+job; subsequent single-pass jobs retain the configured update backend.
+Other unsupported combinations fail with a request to use the ingress path.
+`reference` selects device-side checks with the existing arithmetic order;
+`fused` requires CUDA and Triton and combines video/audio elementwise updates in
+one launch. The output projection and AdaLN matrix operations remain separate.
+
+`RequestDataManager` owns versioned dependency sets and their CPU/device replicas.
+`reserve_request`, `register[_many]`, `prefetch`, `acquire[_many]/release`, `reserve_output/publish`, `evict`
+and `retire_request` preserve source storage through outstanding GPU operations.
+Host backing is pageable; a bounded pinned staging area is used by a transfer
+worker. The CPU and pinned budgets are separate (total host use can include
+both). Idle GPU replicas are retained within the budget and evicted under
+pressure. Step contexts are managed replicas too, so queued contexts cannot pin
+the entire working set. Group prefetch protects one pending dependency set and
+its output capacity from competing admissions, while other already-ready work
+may still acquire available capacity. One request's inputs, static dependencies,
+context and output must fit the device working set. Oversized sets fail explicitly.
+
+Before initial latent allocation, ingress reserves a per-request CPU backing
+quota covering two latent versions, static dependencies and two step contexts.
+This promises offload space without allocating a CPU copy. Context bounds come
+from the packed sequence length, row indices/masks and at most five timestep
+embeddings in the supported non-editing path. Each allocation consumes its
+request's quota; both ranks enforce the same promise, including old versions
+and transfers still being retired. The quota returns only after those uses finish.
+The sum of these promises cannot exceed `state_cpu_bytes`, so even with `count`
+the effective active count may be smaller than `max_active_requests`. A CPU
+budget too small for one complete promise fails before latent construction.
+Waiting admissions stay at ingress instead of placing a blocked initial packet
+ahead of an active request's next step on the state channel.
+Normal admission backpressure has no shutdown timeout. Cancellation stops an
+admission safely after any already submitted codec work finishes; fatal failure
+aborts capacity waits through the manager.
+
+Initial latent/static capacity is reserved after media encoding and before
+denoise-state construction; no GPU latent is built and then queued outside the
+ledger. One admission at a time may retain its prepared codec context while
+awaiting credit. This wait runs outside the codec worker, so queued decodes can
+free capacity; retries reuse the context without repeating encoding. Media
+encoding temporaries still belong to codec workspace. The state receiver reserves capacity from wire metadata,
+before allocating receive tensors, and adopts that reservation into the managed
+records without charging the same allocation twice.
+Cancellation retires queued requests before checking prefetch readiness. Fatal
+scheduler failure aborts unsubmitted capacity waits before draining codec work;
+issued GPU work and transfers keep their leases until completion.
+
+The ingress reservation continues to cover its managed state until all replicas,
+migrations, leases and compute events retire, including after failed admission
+or cancellation. Scheduler polling returns these credits even when no new
+request can be admitted; shutdown drains any remaining credits. Managed sends
+share a completion holder with transport: completion polling drops retained
+tensor aliases before state can be evicted or its budget reused, even while the
+sender is idle. This does not wait for another packet or heartbeat, or add a
+per-message GPU synchronization. Tail state uses
+the shared device pool in ring/pool mode. The whole tail state budget is reserved
+from that pool before the hidden receive arena sizes itself from remaining space.
+State receive allocations consume this reservation. The independent state channel
+has a wire/queue window of twice `state_gpu_bytes` to cover source tensors and
+potential contiguous copies; a decoded packet must fit `state_gpu_bytes`.
+In ring/pool mode, actual wire copies use the existing `wire` progress reserve. These
+budgets exclude model weights, expanded input templates/hidden, workspace and
+allocator/library overhead. Releasing a replica permits allocator reuse; it does
+not force `empty_cache()` or promise a drop in driver-reported reserved memory.
+
+Tail ingress also prepares timestep inputs through the same residency manager.
+CPU scalar plans are built when a step becomes an input candidate, before its
+latent-dependent input assembly. Their unique timesteps and group indices are
+prefetched on the migration stream. The existing compute actor submits the time
+embedder; a managed asynchronous CPU copy supplies the real embedding digest
+for exact AdaLN reuse. Readiness checks return while either copy is pending, so
+other ready requests can advance. No model/cache computation runs on the copy
+worker. Input assembly uses resident indices and a prepared embedding without
+per-step H2D copies or embedding hashes on the dispatch thread. The forward
+context owns a clone, so retiring preparation storage cannot invalidate queued
+transport. Admission reserves auxiliary backing and device working-set capacity;
+pinned staging, cancellation and retirement use the existing manager.
+This path currently applies to managed tail requests; ingress baseline and
+per-row editing retain their original preparation path.
+
+The tail actor retains one compute stream. Transfers and status readback run
+separately; per-tensor finite checks do not read GPU scalars on the compute or
+dispatch thread. A new latent version is published only after its numerical
+status passes. Asynchronous execution still consumes GPU resources and is not
+a claim of concurrent kernels or maximum throughput.
+
+Validation entry points:
+
+```bash
+PYTHONPATH=src python -m unittest discover -s tests -p 'test_request_residency.py' -v
+PYTHONPATH=src python -m unittest discover -s tests -p 'test_tail*.py' -v
+PYTHONPATH=src python -m unittest discover -s tests -p 'test_h3_fl2va.py' -v
+PYTHONPATH=src python -m unittest discover -s tests -p 'test_h3_pipeline.py' -v
+```
+
+CUDA numerical tests skip when CUDA is unavailable. The CPU Gloo tests cover
+two/three ranks, small-capacity eviction/prefetch, error/cancellation cleanup and
+ring/pool feedback reuse. Native H3 lifecycle/loader tests require the bundled
+vLLM-Omni runtime. These tests do not replace a full-model GPU smoke.
+
+For performance qualification, run the same workload/seed/active limit/partition
+in fresh output directories with `--repeats 3` for each of:
+`ingress/reference`, `tail/reference`, `tail/fused`. The benchmark accepts the
+switches above and records them in each case manifest. Existing capture probes
+now include `tail/latent_update`, `tail/status_check` and `state/transfer`.
+`tail_update_completed` events report tail residency peaks, transferred bytes,
+and projection/update GPU elapsed times. GPU elapsed ranges are not kernel-busy
+time, and dispatch gaps are not automatically GPU idle time.
+
+Do not promote the experimental path until a full-model correctness smoke and
+repeated GPU throughput comparisons pass. The existing production run and its
+frozen source are not changed by enabling or testing this checkout.

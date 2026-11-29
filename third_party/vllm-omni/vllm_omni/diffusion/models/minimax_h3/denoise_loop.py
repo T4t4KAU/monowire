@@ -187,6 +187,20 @@ class MiniMaxH3DenoiseBranch:
             seq_len=self.seq_len,
         )
 
+    def scalar_time_plan(
+        self, *, t_video: float, t_audio: float, imgvid_cond_timestep: float,
+        audio_ref_cond_timestep: float, locked_audio: bool | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """CPU-only plan; callers may prefetch it before assembling GPU inputs."""
+        locked = self.locked_audio_rows is not None if locked_audio is None else locked_audio
+        values = torch.tensor(
+            [t_video, t_video, imgvid_cond_timestep,
+             1.0 if locked else t_audio, audio_ref_cond_timestep],
+            dtype=torch.float32, device="cpu",
+        )[self._present_time_groups]
+        unique, inverse = torch.unique(values, sorted=True, return_inverse=True)
+        return {"unique_timesteps": unique, "group_inverse": inverse}
+
     def forward_kwargs(
         self,
         *,
@@ -198,19 +212,24 @@ class MiniMaxH3DenoiseBranch:
         audio_ref_cond_timestep: float,
         video_target_timesteps: torch.Tensor | None = None,
         audio_target_timesteps: torch.Tensor | None = None,
+        time_plan: dict[str, torch.Tensor] | None = None,
     ) -> dict[str, Any]:
         x = self.x_base.clone()
         x[0].index_copy_(0, self.img_pos_dev, video_rows)
         audio_x = self.audio_x_base.clone()
         audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
-        if video_target_timesteps is None and audio_target_timesteps is None:
-            values = torch.tensor(
-                [t_video, t_video, imgvid_cond_timestep,
-                 t_audio if self.locked_audio_rows is None else 1.0, audio_ref_cond_timestep],
-                dtype=torch.float32, device="cpu",
-            )[self._present_time_groups]
-            unique_timesteps, group_inverse = torch.unique(values, sorted=True, return_inverse=True)
-            inverse_indices = group_inverse.to(self.device)[self._time_group_indices]
+        if time_plan is not None:
+            if video_target_timesteps is not None or audio_target_timesteps is not None:
+                raise ValueError("Scalar time plans cannot replace per-row editing timesteps")
+            unique_timesteps = time_plan["unique_timesteps"]
+            inverse_indices = time_plan["group_inverse"][self._time_group_indices]
+        elif video_target_timesteps is None and audio_target_timesteps is None:
+            plan = self.scalar_time_plan(
+                t_video=t_video, t_audio=t_audio, imgvid_cond_timestep=imgvid_cond_timestep,
+                audio_ref_cond_timestep=audio_ref_cond_timestep,
+            )
+            unique_timesteps = plan["unique_timesteps"]
+            inverse_indices = plan["group_inverse"].to(self.device)[self._time_group_indices]
         else:
             timesteps = torch.empty(self.seq_len, dtype=torch.float32, device=self.device)
             self.fill_timesteps(
