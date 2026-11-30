@@ -1,8 +1,12 @@
+import gc
 import threading
 import time
 import unittest
+import weakref
+from unittest.mock import patch
 
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from monowire.residency import DataHandle, RequestDataManager
 
@@ -104,6 +108,126 @@ class ResidencyTests(unittest.TestCase):
             self.manager.poll()
         self.assertEqual(self.manager.used["host"], 0)
         self.assertEqual(self.manager.pinned_used, 0)
+
+    def test_failed_copy_traceback_does_not_own_partial_storage(self):
+        m, h = self.manager, DataHandle("r", "state")
+        m.register(h, torch.ones(8))
+        references = []
+
+        def fail(*args):
+            temporary = torch.ones(8)
+            references.append(weakref.ref(temporary))
+            raise OSError("partial migration failed")
+
+        m._copy = fail
+        m.prefetch(h, version=0, location="host")
+        future = m.records[h].pending["host"][0]
+        self.until(future.done)
+        error = future.exception()  # The failure report may legitimately be kept.
+        try:
+            m.poll()
+        except OSError as raised:
+            self.assertIs(raised, error)
+        else:
+            self.fail("Failed migration did not propagate")
+        gc.collect()
+        self.assertTrue(all(ref() is None for ref in references))
+        self.assertEqual(str(error), "partial migration failed")
+        self.assertEqual(m.used["host"], 0)
+
+    def test_partial_multistorage_prefetch_releases_storage_with_error_retained(self):
+        m, h = self.manager, DataHandle("r", "latents")
+        video, audio = torch.ones(8), torch.ones(4)
+        sources = [StorageWeakRef(t.untyped_storage()) for t in (video, audio)]
+        m.register(h, {"video": [video, video[::2]], "audio": (audio,)})
+        del video, audio
+        clone = torch.Tensor.clone
+        copies = []
+
+        def fail_on_second_storage(raw):
+            if copies:
+                raise OSError("second storage copy failed")
+            result = clone(raw)
+            copies.append(StorageWeakRef(result.untyped_storage()))
+            return result
+
+        with patch.object(torch.Tensor, "clone", fail_on_second_storage):
+            m.prefetch(h, version=0, location="host")
+            future = m.records[h].pending["host"][0]
+            error = future.exception(timeout=5)
+        try:
+            m.close()
+        except ExceptionGroup as caught:
+            shutdown_error = caught
+        else:
+            self.fail("Shutdown should report the failed copy")
+        self.assertEqual(str(error), "second storage copy failed")
+        self.assertIs(shutdown_error.exceptions[0], error)
+        self.assertEqual(m.used, {"device": 0, "host": 0})
+        self.assertEqual(m.pinned_used, 0)
+        self.assertFalse(m.records)
+        gc.collect()
+        self.assertEqual(len(copies), 1)
+        self.assertTrue(copies[0].expired(), "Retained traceback owns the partial copy")
+        self.assertTrue(all(ref.expired() for ref in sources), "Retained traceback owns inputs")
+
+    def test_copy_submission_failure_rolls_back_all_credits(self):
+        m, h = self.manager, DataHandle("r", "state")
+        m.register(h, torch.ones(8))
+        with patch.object(m.worker, "submit", side_effect=RuntimeError("executor unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "executor unavailable"):
+                m.prefetch(h, version=0, location="host")
+        self.assertEqual(m.used, {"device": 32, "host": 0})
+        self.assertEqual(m.pinned_used, 0)
+        self.assertEqual(m.records[h].copies["device"].readers, 0)
+        self.assertFalse(m.records[h].pending)
+        m.retire_request("r")
+        self.assertFalse(m.records)
+
+    def test_mixed_transfer_failure_does_not_retain_successful_copies(self):
+        m = self.manager
+        handles = [DataHandle(key, "state") for key in ("first", "failed", "last")]
+        for handle in handles:
+            m.register(handle, torch.ones(4))
+        failed_source = m.records[handles[1]].copies["device"]
+        gate, references = threading.Event(), []
+        original = m._copy
+
+        def copy(source, location):
+            if not gate.wait(3):
+                raise TimeoutError("Migration test gate timed out")
+            if source is failed_source:
+                raise OSError("middle migration failed")
+            value = original(source, location)
+            references.append(weakref.ref(value))
+            return value
+
+        m._copy = copy
+        try:
+            for handle in handles:
+                m.prefetch(handle, version=0, location="host")
+            failure = m.records[handles[1]].pending["host"][0]
+            gate.set()
+            m.worker.shutdown(wait=True)
+            # Keep both the failure Future and the full shutdown traceback.
+            try:
+                m.close()
+            except ExceptionGroup as error:
+                retained_error = error
+            else:
+                self.fail("Failed migration did not propagate from close")
+            self.assertEqual(len(retained_error.exceptions), 1)
+            self.assertIs(retained_error.exceptions[0], failure.exception())
+            self.assertEqual(str(failure.exception()), "middle migration failed")
+            self.assertEqual(m.used, {"device": 0, "host": 0})
+            self.assertEqual(m.pinned_used, 0)
+            self.assertFalse(m.records)
+            gc.collect()
+            self.assertEqual(len(references), 2)
+            self.assertTrue(all(ref() is None for ref in references),
+                            "Mixed migration failure retains a successful copy")
+        finally:
+            gate.set()
 
     def test_new_version_does_not_wait_for_old_copy(self):
         h = DataHandle("r", "state")

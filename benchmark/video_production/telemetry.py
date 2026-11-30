@@ -92,6 +92,20 @@ def process_memory():
     return result
 
 
+def storage_metadata(roots):
+    """Capture tensor and allocator metadata at the same sampling boundary."""
+    import torch
+
+    details = tensor_metadata(roots)
+    if torch.cuda.is_initialized():
+        device = f"cuda:{torch.cuda.current_device()}"
+        allocated = torch.cuda.memory_allocated()
+        details.update(allocated_bytes=allocated,
+                       allocated_minus_explicit_cuda_bytes=(
+                           allocated - details["unique_bytes"].get(device, 0)))
+    return details
+
+
 def device_memory_sample(nvml, handle, processes):
     """Device totals remain useful when NVML exposes host-namespace PIDs."""
     info = nvml.nvmlDeviceGetMemoryInfo(handle)
@@ -137,6 +151,8 @@ class Observer:
         self.capture_calls = 0
         self.capture_active = False
         self.capture_finished = False
+        self._phase_context = threading.local()
+        self._owner_thread = threading.get_ident()
         self.phase = "initialize"
         self.lock = threading.RLock()
         self.stream = (Path(output) / f"events-rank{rank}.jsonl").open("w", buffering=1)
@@ -154,6 +170,15 @@ class Observer:
         except Exception as exc:
             self.emit("nvml_unavailable", reason=type(exc).__name__)
 
+    @property
+    def phase(self):
+        default = "initialize" if threading.get_ident() == self._owner_thread else "background"
+        return getattr(self._phase_context, "phase", default)
+
+    @phase.setter
+    def phase(self, value):
+        self._phase_context.phase = value
+
     def emit(self, event, **values):
         with self.lock:
             self.stream.write(
@@ -162,6 +187,8 @@ class Observer:
                         event=event,
                         rank=self.rank,
                         pid=os.getpid(),
+                        thread_id=threading.get_native_id(),
+                        thread_name=threading.current_thread().name,
                         monotonic_ns=time.monotonic_ns(),
                         unix_ns=time.time_ns(),
                         phase=self.phase,
@@ -250,26 +277,21 @@ class Observer:
         self.thread = threading.Thread(target=sample, daemon=True)
         self.thread.start()
 
-    def storage(self, label, **roots):
+    def storage(self, label, *, roots_factory=None, **roots):
         if self.diagnostic:
-            import torch
-
             now = time.monotonic()
             last = getattr(self, "_storage_sample_times", {})
             if now - last.get(label, float("-inf")) < self.interval:
                 return
             last[label] = now
             self._storage_sample_times = last
-            details = tensor_metadata(roots)
-            if torch.cuda.is_initialized():
-                device = f"cuda:{torch.cuda.current_device()}"
-                allocated = torch.cuda.memory_allocated()
-                details.update(
-                    allocated_bytes=allocated,
-                    allocated_minus_explicit_cuda_bytes=(
-                        allocated - details["unique_bytes"].get(device, 0)
-                    ),
-                )
+            if roots_factory is not None:
+                roots.update(roots_factory())
+            self.storage_snapshot(label, storage_metadata(roots))
+
+    def storage_snapshot(self, label, details):
+        """Emit previously captured metadata without retaining tensor payloads."""
+        if self.diagnostic:
             self.emit("storage", label=label, **details)
 
     def drain_gpu_events(self, *, wait=False):

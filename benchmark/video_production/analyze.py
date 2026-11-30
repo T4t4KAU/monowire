@@ -96,10 +96,12 @@ def compare(summaries):
     for item in summaries:
         result = item.get("result")
         if item["status"] == "complete" and result and result["ranking_eligible"]:
-            groups[item["workload_sha256"]][item["backend"]].append(result["seconds"])
+            scope = next(key for key in ("job_wall_seconds", "launcher_wall_seconds", "seconds")
+                         if key in result)
+            groups[(item["workload_sha256"], scope)][item["backend"]].append(result[scope])
     comparisons = []
-    for digest, backends in groups.items():
-        row = dict(workload_sha256=digest, backends={})
+    for (digest, scope), backends in groups.items():
+        row = dict(workload_sha256=digest, timing_scope=scope, backends={})
         for backend, times in backends.items():
             row["backends"][backend] = dict(
                 repeats=len(times),

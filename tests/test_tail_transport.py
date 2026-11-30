@@ -31,17 +31,26 @@ class ToyStage:
         return [dict(p.payload) for p in prepared]
 
     def combine_requests(self, items):
-        return {"hidden": torch.cat([item["hidden"] for item in items])}
+        packet = {"hidden": torch.cat([item["hidden"] for item in items])}
+        if "t_emb" in items[0]:
+            packet["t_emb"] = items[0]["t_emb"]
+        return packet
 
     def compute(self, packet):
         packet["hidden"] = packet["hidden"] + 1
         return packet
 
     def finish_transformer_forward(self, hidden, **context):
+        if "embedding_value" in context:
+            torch.testing.assert_close(context["infer_out_pos"], torch.arange(3))
+            torch.testing.assert_close(context["audio_pos"], torch.arange(3, 6))
+            torch.testing.assert_close(context["t_emb"], torch.tensor([context["embedding_value"]]))
+            torch.testing.assert_close(context["update_mask"], torch.ones(3, dtype=torch.bool))
+            torch.testing.assert_close(context["update_audio_mask"], torch.zeros(3, dtype=torch.bool))
         return hidden[:3], hidden[3:]
 
 
-def run_tail_worker(rank, path, world, small=False, strategy=None, contexts=False, host_bytes=None):
+def run_tail_worker(rank, path, world, small=False, strategy=None, contexts=False, host_bytes=None, compact=False):
     dist.init_process_group(
         "gloo",
         init_method=Path(path).as_uri(),
@@ -101,6 +110,16 @@ def run_tail_worker(rank, path, world, small=False, strategy=None, contexts=Fals
                     )
                     for name in ("video", "audio")
                 }
+            block_metadata = {}
+            if compact:
+                embedding_value = float(ord(key[-1]) + step)
+                message["context"] = {"embedding_value": embedding_value}
+                message["context_refs"] = ("t_emb", "update_mask", "update_audio_mask", "infer_out_pos", "audio_pos")
+                block_metadata["t_emb"] = torch.tensor([embedding_value])
+                if step == 0:
+                    message["static"]["positions"] = dict(infer_out_pos=torch.arange(3), audio_pos=torch.arange(3, 6))
+                    message["static"]["video"]["mask"] = torch.ones(3, dtype=torch.bool)
+                    message["static"]["audio"]["mask"] = torch.zeros(3, dtype=torch.bool)
             return PreparedStep(
                 key,
                 step,
@@ -112,13 +131,16 @@ def run_tail_worker(rank, path, world, small=False, strategy=None, contexts=Fals
                     tail_state=message,
                     state_route=(key, step),
                     data_leases=[],
+                    **block_metadata,
                 ),
             )
 
         async def submit(p):
             while not executor.can_submit or not executor.can_submit_prepared([p]):
                 await asyncio.sleep(0.001)
-            return await asyncio.wait_for(executor.submit([p])[0], 15)
+            result = await asyncio.wait_for(executor.submit([p])[0], 15)
+            assert "local_ready" in result and result["local_ready"] is None  # CPU channel drained.
+            return result
 
         history = []
 
@@ -183,7 +205,76 @@ def run_tail_worker(rank, path, world, small=False, strategy=None, contexts=Fals
         dist.destroy_process_group()
 
 
+class StateSubmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def check_state_order(self, device):
+        from monowire.models.h3.adapter import H3StageAdapter
+
+        order = []
+        cuda = torch.device(device).type == "cuda"
+        channel_stream = torch.cuda.Stream() if cuda else None
+        state_copy = []
+        copied = torch.cuda.Event(enable_timing=True) if cuda else None
+        def send_state(message, ready, on_sent):
+            order.append("state")
+            if cuda:
+                with torch.cuda.stream(channel_stream):
+                    channel_stream.wait_event(ready)
+                    state_copy.append(message["data"].clone())
+                    copied.record()
+                    on_sent(copied)
+            else:
+                on_sent(None)
+
+        def block(hidden, **kwargs):
+            if cuda and order[-1] == "state":
+                torch.cuda._sleep(400000000)
+            order.append("block")
+            return hidden + 1
+
+        group = SimpleNamespace(rank_in_group=0, device=device)
+        stage = H3StageAdapter(SimpleNamespace(start_layer=0, end_layer=6, blocks=[block] * 6,
+                                                pp_group=group, adaln_cache=None))
+        queue = SimpleNamespace(full=lambda: False)
+        link = object.__new__(TailIngress)
+        link.device = device
+        link.sender = SimpleNamespace(check=lambda: None, queue=queue, submit_nowait=send_state)
+        stage.state_link = link
+        executor = PipelineExecutor(stage, PipelineTopology((6, 6)), {})
+        executor.start = lambda: None
+        executor.sender = SimpleNamespace(queue=queue, submit_nowait=lambda *args: order.append("hidden"))
+        data = torch.ones(1, device=device)
+        prepared = PreparedStep("r", 0, False, "shape", dict(
+            next_layer=0, transformer=stage.transformer, hidden=data[:, None],
+            arguments=dict(num_requests=1, rope_table=data), adaln_key=None, entry=None,
+            state_route=("r", 0), state=SimpleNamespace(extra={"monowire_data_leases": []}),
+            tail_state={"data": data}, state_ready=torch.cuda.current_stream().record_event() if cuda else None,
+            data_leases=[]))
+        future, = executor.submit([prepared])
+        self.assertEqual(order, ["state"] + ["block"] * 6 + ["hidden"])
+        if cuda:
+            computed = torch.cuda.Event(enable_timing=True)
+            computed.record()
+            computed.synchronize()
+            copied.synchronize()
+            # Compare device timestamps. Cold host-side setup can outlast both streams.
+            self.assertGreater(copied.elapsed_time(computed), 0)
+            torch.testing.assert_close(state_copy[0], data)
+        future.cancel()
+
+    async def test_state_sent_before_local_blocks(self):
+        await self.check_state_order("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
+    async def test_state_copy_completes_before_queued_local_blocks(self):
+        await self.check_state_order("cuda:0")
+
+
 class TailTransportTests(unittest.TestCase):
+    def test_projection_reuses_hidden_and_static_data_including_zero_tensor_state_steps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mp.spawn(run_tail_worker, args=(str(Path(directory) / "store"), 3, False, None,
+                                            False, None, True), nprocs=3, join=True)
+
     def test_host_pressure_defers_new_requests_without_blocking_active_steps(self):
         for host_bytes in (200, 400):
             with self.subTest(host_bytes=host_bytes), tempfile.TemporaryDirectory() as directory:

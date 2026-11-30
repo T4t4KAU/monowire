@@ -8,7 +8,9 @@ from functools import partial
 import torch
 
 from ...async_utils import await_completion
-from ...channels import ready_event
+from ...channels import _clear_exception_frames, ready_event
+
+_CALLER_STREAM = object()
 
 
 class CodecOffloader:
@@ -90,28 +92,45 @@ class CodecWorker:
     def __init__(self, device):
         self.device = torch.device(device)
         self.stream = torch.cuda.Stream(device=device) if self.device.type == "cuda" else None
+        if self.stream is not None:
+            # Order model initialization once, before the first DiT submission.
+            self.stream.wait_stream(torch.cuda.current_stream(self.device))
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="monowire-codec")
         self.closed = False
 
-    def _run(self, operation, ready):
+    def _run(self, operation, ready, host_reads):
         if self.stream is not None:
             torch.cuda.set_device(self.device)
         context = torch.cuda.stream(self.stream) if self.stream is not None else nullcontext()
-        with torch.inference_mode(), context:
-            if ready is not None:
-                self.stream.wait_event(ready)
-            try:
-                return operation()
-            finally:
-                if self.stream is not None:
-                    self.stream.synchronize()
+        try:
+            with torch.inference_mode(), context:
+                if ready is not None:
+                    if host_reads:
+                        # A CPU reader of pinned memory is outside CUDA stream ordering.
+                        ready.synchronize()
+                    else:
+                        self.stream.wait_event(ready)
+                try:
+                    return operation()
+                finally:
+                    if self.stream is not None:
+                        self.stream.synchronize()
+        except BaseException as error:
+            # A failed decode/CPU handoff can leave partial outputs in exited
+            # frames. The stream has drained before the caller returns capacity.
+            _clear_exception_frames(error)
+            raise
+        finally:
+            operation = ready = None
 
-    async def run(self, operation, *args):
+    async def run(self, operation, *args, ready=_CALLER_STREAM, host_reads=False):
+        """Order from the caller by default; ready=None requires completed inputs."""
         if self.closed:
             raise RuntimeError("Codec worker is closed")
-        ready = ready_event(self.device)
+        if ready is _CALLER_STREAM:
+            ready = ready_event(self.device)
         future = asyncio.get_running_loop().run_in_executor(
-            self.pool, self._run, partial(operation, *args), ready
+            self.pool, self._run, partial(operation, *args), ready, host_reads
         )
         return await await_completion(future)
 

@@ -135,25 +135,36 @@ class PipelineExecutor:
                     if not (self.closed or self.sealed) or self.waiting:
                         self._fail(RuntimeError("Suffix stopped before ingress closed and drained"))
                 else:
-                    if SLOT_KEY in message:
-                        for item in message.get("items", ()):
-                            if item.get("hidden") is not None:
-                                item["hidden"] = item["hidden"].clone()
-                            if "result" in item:
-                                from .residency import map_tensors
-
-                                item["result"] = map_tensors(item["result"], lambda t: t.clone())
+                    for item in message.get("items", ()):
+                        result = item.get("result")
+                        if isinstance(result, dict) and result.get("kind") == "tail_update":
+                            result["local_ready"] = received.ready
                     self._deliver(message)
             except Exception as error:
                 # Continue draining after a protocol error so peers can STOP.
                 self._fail(error)
             finally:
                 if isinstance(received.value, dict) and SLOT_KEY in received.value:
-                    retire_message(received.value, ready_event(channel.device))
+                    retire_message(received.value, received.ready)
                 if feedback is not None:
                     feedback.task_done()
                 elif self.memory_pool is None:
                     credits.release()
+
+        def detach_from_slot(received):
+            # The channel stream produced the slot. Release its credit only
+            # after the clone and the delivery callback; the receive loop must
+            # not hold an item reference while waiting for the next message.
+            from .residency import map_tensors
+
+            with channel._context(), torch.inference_mode():
+                try:
+                    for item in received.value.get("items", ()):
+                        for field in ("hidden", "result"):
+                            if field in item:
+                                item[field] = map_tensors(item[field], torch.clone)
+                finally:
+                    received.ready = ready_event(channel.device)
 
         def receive_loop():
             while True:
@@ -161,13 +172,18 @@ class PipelineExecutor:
                 # consumes them. I/O can advance independently of its event loop.
                 if feedback is None and self.memory_pool is None:
                     credits.acquire()
+                received = None
                 try:
                     received = channel.recv()
+                    if isinstance(received.value, dict) and SLOT_KEY in received.value:
+                        detach_from_slot(received)
                     if received.ready is not None:
                         # Never insert an unfinished return's dependency ahead
                         # of unrelated computation on the owner's CUDA stream.
                         received.ready.synchronize()
                 except Exception as error:
+                    if received is not None:
+                        retire_message(received.value, received.ready)
                     if feedback is None and self.memory_pool is None:
                         credits.release()
                     loop.call_soon_threadsafe(self._fail, error)
@@ -223,6 +239,15 @@ class PipelineExecutor:
             for future, output in zip(futures, outputs, strict=True):
                 future.set_result(output)
             return futures
+        tickets = range(self.next_ticket, self.next_ticket + len(prepared))
+        self.next_ticket = tickets.stop
+        if self.state_link is not None:
+            try:
+                for step, ticket in zip(prepared, tickets, strict=True):
+                    self.state_link.submit_prepared(step, ticket)
+            except Exception as error:
+                self._fail(error)
+                raise self.failure
         with self.memory_pool.workspace() if self.memory_pool else nullcontext():
             items = self.stage.export_requests(prepared)
         if len(items) != len(prepared):
@@ -238,13 +263,9 @@ class PipelineExecutor:
                 future.set_result(item["hidden"])
             return futures
         try:
-            for item, future in zip(items, futures, strict=True):
-                ticket = self.next_ticket
-                self.next_ticket += 1
+            for item, future, ticket in zip(items, futures, tickets, strict=True):
                 self.waiting[ticket] = future
                 item["ticket"] = ticket
-                if self.state_link is not None:
-                    self.state_link.submit(item.pop("tail_state"), ticket, item.pop("data_leases"))
             self.sender.submit_nowait({"items": items}, ready_event(self.stage.group.device))
         except Exception as error:
             self._fail(error)

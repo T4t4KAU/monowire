@@ -2,13 +2,14 @@
 
 import asyncio
 from contextlib import nullcontext
+from dataclasses import fields, is_dataclass
 from functools import partial
 from uuid import uuid4
 
 import torch
 
 from ...async_utils import await_completion
-from ...channels import ready_event, record_stream
+from ...channels import _clear_exception_frames, ready_event, record_stream
 from ...continuous import PreparedStep
 from ...memory import storage_bytes
 from ...residency import DataHandle
@@ -16,6 +17,32 @@ from ...tensor_payload import SharedTensor, TensorParts
 from .input_preparation import InputPreparation
 from .io import CodecWorker
 from .packing import pack_requests, validate_block_kwargs
+
+_UNSPECIFIED = object()
+
+# Native branch attributes and all static kwargs that share each position tensor.
+_PROJECTION_POSITIONS = {
+    "infer_out_pos": ("img_pos_dev", ("img_pos_info", "img_pos_for_infer_output_info")),
+    "audio_pos": ("audio_pos_dev", ("audio_pos_info",)),
+}
+
+
+def _host_inputs(value, depth=0):
+    """Check device metadata only. Unknown objects keep producer-stream ordering."""
+    if depth > 32:
+        return False
+    if isinstance(value, torch.Tensor):
+        # A user-provided pinned buffer may still be receiving a D2H copy.
+        return value.device.type == "cpu" and not value.is_pinned()
+    if isinstance(value, torch.Generator):
+        return value.device.type == "cpu"
+    if isinstance(value, dict):
+        return all(_host_inputs(item, depth + 1) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_host_inputs(item, depth + 1) for item in value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return all(_host_inputs(getattr(value, f.name), depth + 1) for f in fields(value))
+    return value is None or isinstance(value, (str, bytes, int, float, bool))
 
 
 class _StateAdmissionPending(BufferError):
@@ -93,6 +120,10 @@ class H3RequestAdapter:
         limits = self.pipeline.monowire_memory_limits
         return int(tokens * limits.request_bytes_per_token + limits.request_fixed_bytes)
 
+    async def estimate_request_bytes_async(self, value, *, ready=None):
+        # The native layout decoder can read CPU memory or materialize a CUDA layout.
+        return await self.io.run(self.estimate_request_bytes, value, ready=ready, host_reads=True)
+
     def _state_size(self, state):
         from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
 
@@ -129,33 +160,57 @@ class H3RequestAdapter:
         if required > reserved:
             raise RuntimeError(f"In-flight context/return needs {required}; reserved {reserved}")
 
-    async def admit(self, key, value):
-        from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
-        from vllm_omni.diffusion.worker.utils import StepRequestState
+    def admission_dependencies(self, value):
+        codec = getattr(self, "io", None)
+        if codec is None or codec.device.type != "cuda":
+            return {}
+        # Called on the submitting stream before this request enters the queue.
+        return {"ready": None if _host_inputs(value) else ready_event(self.pipeline.device)}
 
-        prompt, sampling = value
+    def _prepare_encode(self, state, **kwargs):
+        # Inspect external conditioning on the codec stream after the producer
+        # event. Decoding its layout may read a device tensor back to the CPU.
+        if kwargs.get("prepared_context") is None:
+            self._validate_prompt(state.prompt, state.sampling)
+        return self.pipeline.prepare_encode(state, **kwargs)
+
+    def _validate_prompt(self, prompt, sampling):
         extra = sampling.extra_args or {}
         if self.pipeline.load_text_encoder or self.pipeline.load_vae_encoder:
             _, media = self.pipeline._extract_prompt(prompt)
             task = self.pipeline._resolve_task(
                 extra.get("task"), media, audio_mode=extra.get("audio_mode", "native")
             )
+            images = media.get("image") if media else None
+            unsupported = (isinstance(images, (tuple, list)) and len(images) > 1
+                           or extra.get("keyframe_frame_indices") not in (None, (), [], [0], (0,)))
         else:
-            task = self.pipeline._resolve_task(
-                self.pipeline._extract_encoder_conditioning(prompt).task
-            )
+            condition = self.pipeline._extract_encoder_conditioning(prompt)
+            task = self.pipeline._resolve_task(condition.task)
+            unsupported = (self.state_link is not None and
+                           (condition.keyframe_frame_indices not in ((), (0,)) or bool(condition.guide_blocks)))
         if task not in {"t2va", "fl2va", "ref2va"}:
             raise ValueError("Continuous H3 supports t2va, fl2va and ref2va requests only")
+        if self.state_link is not None and (task not in {"t2va", "fl2va"} or unsupported or extra.get("latent_upscale")):
+            raise ValueError("Tail update supports plain T2VA/first-frame FL2VA only; use ingress")
+
+    async def admit(self, key, value, *, ready=_UNSPECIFIED):
+        from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
+        from vllm_omni.diffusion.worker.utils import StepRequestState
+
+        prompt, sampling = value
         if (sampling.extra_args or {}).get("sampler", "euler") != "euler":
             raise ValueError("Continuous H3 currently supports Euler only")
         if sampling.lora_request is not None:
             raise ValueError("Continuous H3 requires the original weights without request LoRA")
         state = StepRequestState(request_id=key, prompt=prompt, sampling=sampling)
         try:
+            if ready is _UNSPECIFIED:
+                ready = self.admission_dependencies(value).get("ready")
             if self.state_link is None:
-                state = await self.io.run(self.pipeline.prepare_encode, state)
+                state = await self.io.run(self._prepare_encode, state, ready=ready, host_reads=True)
             else:
-                state = await self._encode_managed(state)
+                state = await self._encode_managed(state, ready=ready)
             # Codec allocations now enter the DiT compute stream. Retain their
             # storage even if a request fails before its queued GPU work ends.
             record_stream(state.latents)
@@ -165,10 +220,14 @@ class H3RequestAdapter:
             if state.extra[native._STEP_TRANSFORMER] is not self.pipeline.transformer:
                 raise ValueError("Continuous H3 requests must use the shared partition transformer")
             if self.state_link is not None:
-                await self._register_managed(state, task)
+                await self._register_managed(state)
             return state
-        except BaseException:
+        except BaseException as error:
             self.release(state)
+            # A retained admission error owns the completed registration frames.
+            # Clear their locals and drop inputs from this still-executing frame.
+            _clear_exception_frames(error)
+            del state, value, prompt, sampling, ready
             raise
 
     def prepare(self, state):
@@ -195,7 +254,24 @@ class H3RequestAdapter:
                                   state.extra[native._STEP_SIGMAS_AUDIO])
             schedule = native._minimax_h3_step_schedule(state)
             key = state.extra["monowire_data_key"]
-            message = dict(key=key, step=step, context=prepared.payload["output_context"],
+            # Physical B1 preserves the block embedding in the hidden packet.
+            # Only replace exact aliases; external projection contexts may differ.
+            context = dict(prepared.payload.pop("output_context"))
+            references = []
+            shared = {"t_emb": prepared.payload["arguments"]["t_emb"],
+                      "update_mask": leases[1].value["video"]["mask"],
+                      "update_audio_mask": leases[1].value["audio"]["mask"]}
+            for name, source in shared.items():
+                if source is not None and context.get(name) is source:
+                    del context[name]
+                    references.append(name)
+            for name, source in leases[1].value.get("positions", {}).items():
+                candidate = context.get(name)
+                if (isinstance(candidate, torch.Tensor) and candidate.dtype == source.dtype
+                        and not candidate.is_neg() and candidate.is_set_to(source)):
+                    del context[name]
+                    references.append(name)
+            message = dict(key=key, step=step, context=context, context_refs=tuple(references),
                            adaln_key=prepared.payload["adaln_key"],
                            final=step == len(sigmas_v) - 2,
                            schedule={"video": (schedule["t_video"], sigmas_v[step], sigmas_v[step + 1]),
@@ -212,12 +288,12 @@ class H3RequestAdapter:
                 time_inputs.retire()
                 leases = state.extra["monowire_data_leases"] = leases[:2]
             prepared.payload.update(tail_state=message, state_route=(key, step),
-                                    data_leases=leases, state=state)
+                                    data_leases=leases, state=state, state_ready=ready_event(self.pipeline.device))
             return prepared
         finally:
             self._unbind_managed(state)
 
-    async def _encode_managed(self, state):
+    async def _encode_managed(self, state, *, ready=None):
         """Only one admission holds codec context while awaiting state capacity.
 
         The wait leaves the codec worker available for decodes that free space;
@@ -229,10 +305,11 @@ class H3RequestAdapter:
                 self.state_link.manager.check_active()
                 try:
                     return await self.io.run(partial(
-                        self.pipeline.prepare_encode, prepared_context=context,
-                        before_denoise=partial(self._reserve_initial_state, state)), state)
+                        self._prepare_encode, prepared_context=context,
+                        before_denoise=partial(self._reserve_initial_state, state)), state, ready=ready, host_reads=True)
                 except _StateAdmissionPending as pending:
                     context = pending.context
+                    ready = None  # Previous attempt drained this codec stream.
                 while True:
                     try:
                         self._reserve_initial_state(state, context)
@@ -257,7 +334,8 @@ class H3RequestAdapter:
         latent_bytes = 4 * (96 * video_rows + 32 * audio_rows)
         # indices + anchor_indices partition the rows; row_map and bool mask
         # each cover all rows. Anchors/locked audio use FP32, as native H3 does.
-        static_bytes = 17 * (video_rows + audio_rows) + 4 * (96 * video_cond + 32 * audio_cond)
+        # Include one int64 output position per video/audio row.
+        static_bytes = 25 * (video_rows + audio_rows) + 4 * (96 * video_cond + 32 * audio_cond)
         locked = context.get("locked_audio_rows")
         if locked is not None:
             static_bytes += locked.untyped_storage().nbytes() // locked.element_size() * 4
@@ -300,26 +378,11 @@ class H3RequestAdapter:
         state.extra["monowire_initial_staging"] = staging
         state.extra["monowire_initial_reservation"] = reservation
 
-    async def _register_managed(self, state, task):
+    def _initial_static(self, state):
+        """Build row indices on the codec worker while staging capacity is reserved."""
         from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
 
         branch = state.extra[native._STEP_BRANCH]
-        c = (self.pipeline._extract_encoder_conditioning(state.prompt)
-             if not self.pipeline.load_text_encoder and not self.pipeline.load_vae_encoder else None)
-        extra = state.sampling.extra_args or {}
-        unsupported_conditions = c is not None and (
-            c.keyframe_frame_indices not in ((), (0,)) or bool(c.guide_blocks))
-        if c is None:
-            _, media = self.pipeline._extract_prompt(state.prompt)
-            images = media.get("image") if media else None
-            unsupported_conditions = (
-                isinstance(images, (tuple, list)) and len(images) > 1
-                or extra.get("keyframe_frame_indices") not in (None, (), [], [0], (0,)))
-        if (task not in {"t2va", "fl2va"} or state.extra.get(native._STEP_VIDEO_EDIT) is not None
-                or state.extra.get(native._STEP_AUDIO_EDIT) is not None
-                or unsupported_conditions or extra.get("latent_upscale")):
-            raise ValueError("Tail update supports plain T2VA/first-frame FL2VA only; use ingress")
-        key = state.extra["monowire_data_key"]
         static = {}
         for name, mask, anchor, locked in (
             ("video", branch.update_mask, state.extra[native._STEP_COND_ANCHOR], None),
@@ -333,8 +396,32 @@ class H3RequestAdapter:
             mapping = torch.empty(mask.shape[0], dtype=torch.int64)
             mapping[indices] = torch.arange(indices.numel())
             mapping[anchors] = -torch.arange(1, anchors.numel() + 1)
+            # Native encoding already uploaded these masks on the drained codec stream.
+            device_mask = branch.update_mask_dev if name == "video" else branch.audio_update_mask_dev
             static[name] = dict(indices=indices, anchor_indices=anchors, row_map=mapping,
-                                mask=mask, anchor=anchor, locked=locked)
+                                mask=device_mask, anchor=anchor, locked=locked)
+        positions = {}
+        for name, (attr, keys) in _PROJECTION_POSITIONS.items():
+            source = getattr(branch, attr, None)
+            if (isinstance(source, torch.Tensor) and source.dtype == torch.long and source.ndim == 1
+                    and source.is_contiguous() and not source.is_neg()
+                    and source.untyped_storage().nbytes() == source.numel() * source.element_size()
+                    and all(isinstance(branch.static_kwargs.get(k), dict) and
+                            branch.static_kwargs[k].get("position_ids") is source for k in keys)):
+                positions[name] = source
+        static["positions"] = positions
+        state.extra["monowire_position_names"] = tuple(positions)
+        return static
+
+    async def _register_managed(self, state):
+        from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
+
+        if (state.extra.get(native._STEP_VIDEO_EDIT) is not None
+                or state.extra.get(native._STEP_AUDIO_EDIT) is not None):
+            raise ValueError("Tail update supports plain T2VA/first-frame FL2VA only; use ingress")
+        key = state.extra["monowire_data_key"]
+        # Encoding drained its producer stream before returning the masks.
+        static = await self.io.run(self._initial_static, state, ready=None)
         manager = self.state_link.manager
         latent_bytes = storage_bytes({"video": state.latents, "audio": state.extra[native._STEP_AUDIO_ROWS]})
         static_bytes = storage_bytes(static)
@@ -353,13 +440,14 @@ class H3RequestAdapter:
         await await_completion(asyncio.wrap_future(future))
         state.extra.pop("monowire_initial_staging")
         state.extra.pop("monowire_initial_reservation")
-        state.extra["monowire_locked_audio"] = branch.locked_audio_rows is not None
+        state.extra["monowire_locked_audio"] = static["audio"]["locked"] is not None
         self._unbind_managed(state)
 
     def _bind_managed(self, state, latents, static):
         from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
         branch = state.extra[native._STEP_BRANCH]
         state.latents, state.extra[native._STEP_AUDIO_ROWS] = latents["video"], latents["audio"]
+        self._set_positions(state, branch, static.get("positions", {}))
         branch.update_mask_dev = static["video"]["mask"]
         branch.audio_update_mask_dev = static["audio"]["mask"]
         branch.static_kwargs["update_mask"] = branch.update_mask_dev
@@ -367,11 +455,21 @@ class H3RequestAdapter:
         state.extra[native._STEP_COND_ANCHOR] = static["video"]["anchor"]
         state.extra[native._STEP_AUDIO_ANCHOR] = static["audio"]["anchor"]
 
+    @staticmethod
+    def _set_positions(state, branch, positions):
+        for name in state.extra.get("monowire_position_names", ()):
+            attr, keys = _PROJECTION_POSITIONS[name]
+            value = positions.get(name)
+            setattr(branch, attr, value)
+            for key in keys:
+                branch.static_kwargs[key]["position_ids"] = value
+
     def _unbind_managed(self, state):
         from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
         branch = state.extra[native._STEP_BRANCH]
         state.latents = state.extra[native._STEP_AUDIO_ROWS] = None
         state.extra[native._STEP_COND_ANCHOR] = state.extra[native._STEP_AUDIO_ANCHOR] = None
+        self._set_positions(state, branch, {})
         branch.update_mask_dev = branch.audio_update_mask_dev = branch.locked_audio_rows = None
         branch.static_kwargs["update_mask"] = None
 
@@ -493,11 +591,18 @@ class H3RequestAdapter:
             if (output.get("kind") != "tail_update" or output["key"] != key
                     or output["step"] != state.step_index or output["version"] != state.step_index + 1):
                 raise ValueError("Stale or mismatched tail completion")
-            self.state_link.manager.publish(
-                DataHandle(key, "latents"), {"video": output["video"], "audio": output["audio"]},
-                previous_version=state.step_index, version=state.step_index + 1,
-                ready=ready_event(self.pipeline.device),
-                reservation=state.extra.pop("monowire_output_reservation"))
+            manager = self.state_link.manager
+            latents = {"video": output["video"], "audio": output["audio"]}
+            ready = (output["local_ready"] if "local_ready" in output
+                     else ready_event(self.pipeline.device))
+            reservation = state.extra["monowire_output_reservation"]
+            try:
+                manager.publish(DataHandle(key, "latents"), latents, previous_version=state.step_index,
+                                version=state.step_index + 1, ready=ready, reservation=reservation)
+            except BaseException:
+                manager.discard_output(reservation, value=latents, ready=ready)
+                raise
+            del state.extra["monowire_output_reservation"]
             state.step_index += 1
             for name in (native._STEP_VIDEO_SOLVER, native._STEP_AUDIO_SOLVER):
                 state.extra[name].step_index = state.step_index
@@ -540,6 +645,15 @@ class H3RequestAdapter:
     def finished(self, state):
         return state.denoise_completed
 
+    def _post_decode(self, state):
+        """Keep the phased decoder's CPU handoff on the owning codec stream."""
+        output = self.pipeline.post_decode(state)
+        if getattr(output, "to_cpu", False):
+            from .phase_utils import cpu_tree
+
+            output.output = cpu_tree(output.output)
+        return output
+
     async def finish(self, state):
         leases = []
         if self.state_link is not None:
@@ -553,17 +667,17 @@ class H3RequestAdapter:
             manager.discard_output(empty_reservation)
             self._bind_managed(state, leases[0].value, leases[1].value)
         try:
-            output = await self.io.run(self.pipeline.post_decode, state)
+            # acquire_many only returns completed replicas. Managed inputs do
+            # not depend on unrelated DiT work queued on the dispatch stream.
+            dependencies = {"ready": None} if self.state_link is not None else {}
+            output = await self.io.run(self._post_decode, state, **dependencies)
         finally:
             if self.state_link is not None:
                 self._unbind_managed(state)
                 for lease in leases:
-                    self.state_link.manager.release_on_current_stream(lease)
+                    # CodecWorker drains decode and D2H even on cancellation.
+                    self.state_link.manager.release(lease)
         record_stream(output)
-        if getattr(output, "to_cpu", False):
-            from .phase_utils import cpu_tree
-
-            output.output = cpu_tree(output.output)
         return output
 
     async def close(self):
@@ -728,11 +842,11 @@ class H3StageAdapter:
 
     def pack(self, prepared):
         packet, lengths = pack_requests([item.payload for item in prepared])
-        compute_stage(self.transformer, packet, start_layer=prepared[0].payload["next_layer"])
+        self.compute(packet, start_layer=prepared[0].payload["next_layer"])
         return packet, lengths
 
-    def compute(self, packet):
-        return compute_stage(self.transformer, packet)
+    def compute(self, packet, *, start_layer=None):
+        return compute_stage(self.transformer, packet, start_layer=start_layer)
 
     def export_requests(self, prepared):
         """Run the local miss suffix once, then expose independently routable rows."""
@@ -756,11 +870,8 @@ class H3StageAdapter:
             for item, hidden in zip(prepared, outputs, strict=True)
         ]
         for index, item in enumerate(prepared):
-            if "tail_state" in item.payload:
-                exported[index].update(tail_state=item.payload.pop("tail_state"),
-                                       state_route=item.payload["state_route"],
-                                       data_leases=item.payload.pop("data_leases"))
-                item.payload["state"].extra.pop("monowire_data_leases", None)
+            if "state_route" in item.payload:
+                exported[index]["state_route"] = item.payload["state_route"]
             if item.payload["entry"] is None:
                 # Transport owns the packet. Only cached misses need an anchor.
                 del item.payload["hidden"]

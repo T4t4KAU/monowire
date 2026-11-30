@@ -6,8 +6,10 @@ import threading
 import time
 import unittest
 import weakref
+from unittest.mock import patch
 
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from monowire.async_utils import await_completion
 from monowire.memory import storage_bytes
@@ -107,6 +109,29 @@ class InitialUploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(m.backing)
         self.assertEqual(m.used, {"device": 0, "host": 0})
 
+    async def test_queued_upload_keeps_ownership_until_worker_runs(self):
+        m = self.manager()
+        existing = DataHandle("a", "existing")
+        m.register(existing, torch.ones(8))
+        gate = threading.Event()
+        blocker = m.worker.submit(gate.wait, 5)
+        out = m.reserve_output(32, request_id="a")
+        staging = m.reserve_staging(32, request_id="a")
+        future = m.register_initial_async({DataHandle("a", "new"): torch.ones(8)},
+                                          reservation=out, staging=staging)
+        try:
+            self.assertFalse(future.cancel(), "Queued cancellation would bypass upload cleanup")
+            with self.assertRaisesRegex(ValueError, "Invalid output reservation"):
+                m.publish(existing, torch.zeros(8), previous_version=0, version=1, reservation=out)
+            self.assertTrue(staging.inflight and out.inflight)
+            gate.set()
+            await asyncio.wait_for(asyncio.wrap_future(future), 1)
+            self.assertIn(DataHandle("a", "new"), m.records)
+            self.assertEqual(m.pinned_used, 0)
+        finally:
+            gate.set()
+            await asyncio.wrap_future(blocker)
+
     async def test_shutdown_waits_for_initial_upload_before_releasing_reservations(self):
         m = self.manager()
         out = m.reserve_output(32, request_id="a")
@@ -141,6 +166,61 @@ class InitialUploadTests(unittest.IsolatedAsyncioTestCase):
             resume.set()
             if closing is not None:
                 await closing
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
+    async def test_partial_cuda_upload_releases_storages_after_transfer_drain(self):
+        for failing_op in ("pin_memory", "to"):
+            with self.subTest(failing_op=failing_op):
+                m = self.manager("cuda:0")
+                out = m.reserve_output(48, request_id="a")
+                staging = m.reserve_staging(48, request_id="a")
+                h = DataHandle("a", "latents")
+                video, audio = torch.ones(8), torch.ones(4)
+                values = {h: {"video": [video, video[::2]], "audio": (audio,)}}
+                sources = [StorageWeakRef(t.untyped_storage()) for t in (video, audio)]
+                del video, audio
+                copies = {"pin_memory": [], "to": []}
+                live_before_drain = []
+
+                def instrument(name):
+                    original = getattr(torch.Tensor, name)
+
+                    def copy(raw, *args, **kwargs):
+                        if name == failing_op and copies[name]:
+                            raise OSError(f"second {name} failed")
+                        result = original(raw, *args, **kwargs)
+                        copies[name].append(StorageWeakRef(result.untyped_storage()))
+                        return result
+
+                    return copy
+
+                synchronize = m.stream.synchronize
+
+                def drain():
+                    live_before_drain.append(all(not ref.expired() for ref in copies[failing_op]))
+                    synchronize()
+
+                with (
+                    patch.object(torch.Tensor, "pin_memory", instrument("pin_memory")),
+                    patch.object(torch.Tensor, "to", instrument("to")),
+                    patch.object(m.stream, "synchronize", drain),
+                ):
+                    future = m.register_initial_async(values, reservation=out, staging=staging)
+                    del values
+                    error = await asyncio.to_thread(future.exception, 10)
+                self.assertEqual(str(error), f"second {failing_op} failed")
+                self.assertIsNotNone(error.__traceback__)
+                self.assertEqual(len(copies[failing_op]), 1)
+                self.assertEqual(live_before_drain, [True])
+                self.assertFalse(m.records)
+                self.assertEqual(m.pinned_used, 0)
+                m.discard_output(out)
+                m.retire_request("a")
+                m.close()
+                self.assertEqual(m.used, {"device": 0, "host": 0})
+                gc.collect()
+                for ref in [*sources, *copies["pin_memory"], *copies["to"]]:
+                    self.assertTrue(ref.expired(), "Upload failure retained an underlying storage")
 
     @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
     async def test_cuda_upload_does_not_capture_unrelated_compute(self):

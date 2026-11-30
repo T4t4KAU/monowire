@@ -50,11 +50,15 @@ def _encode(value, tensors, dictionary=None):
 
 
 def _decode(spec, tensors, device, dictionary=None, buffers=None):
+    # Use explicit loops for recursive containers. Comprehension/generator
+    # traceback frames can keep closure cells for tensors and buffers alive
+    # even after clear_frames(), retaining a partially decoded failed receive.
     tag = spec[0]
     if tag == "parts":
-        return TensorParts(
-            tuple(_decode(part, tensors, device, dictionary, buffers) for part in spec[1])
-        )
+        parts = []
+        for part in spec[1]:
+            parts.append(_decode(part, tensors, device, dictionary, buffers))
+        return TensorParts(tuple(parts))
     if tag == "shared_ref":
         shared = dictionary.get(spec[1]) if dictionary is not None else None
         if shared is None:
@@ -73,9 +77,14 @@ def _decode(spec, tensors, device, dictionary=None, buffers=None):
         tensors.append((index, tensor))
         return tensor
     if tag == "dict":
-        return {key: _decode(item, tensors, device, dictionary, buffers) for key, item in spec[1]}
+        result = {}
+        for key, item in spec[1]:
+            result[key] = _decode(item, tensors, device, dictionary, buffers)
+        return result
     if tag in ("tuple", "list"):
-        values = [_decode(item, tensors, device, dictionary, buffers) for item in spec[1]]
+        values = []
+        for item in spec[1]:
+            values.append(_decode(item, tensors, device, dictionary, buffers))
         return tuple(values) if tag == "tuple" else values
     if tag == "value":
         return spec[1]
@@ -340,7 +349,9 @@ class TensorChannel:
         lease = None
         if self.memory_pool is not None or self.admission_protocol:
             approval = [None]
-            dist.recv_object_list(approval, src=self.destination, group=self.cpu_group)
+            while approval[0] is None:
+                # Tail admission periodically acknowledges a healthy capacity wait.
+                dist.recv_object_list(approval, src=self.destination, group=self.cpu_group)
             if approval[0] is not True:
                 raise RuntimeError(f"Downstream memory admission rejected: {approval[0]}")
         wire_pool = self.wire_memory_pool
@@ -372,7 +383,20 @@ class TensorChannel:
                 self._finish_transfer(done, resources)
                 retire_message(message, done)
 
+    def admission_pending(self):
+        dist.send_object_list([None], dst=self.source, group=self.cpu_group)
+
     def recv(self):
+        try:
+            return self._recv()
+        except BaseException as error:
+            # Receive cleanup has handed issued work to the in-flight queue.
+            # A saved receiver failure must not independently retain payloads
+            # after that queue and its admission reservation have drained.
+            _clear_exception_frames(error)
+            raise
+
+    def _recv(self):
         if self.inflight.byte_capacity is None:
             self.inflight.reserve()
         metadata = [None]
@@ -431,6 +455,7 @@ class TensorChannel:
                     admission.close()
                 raise
         tensors, works = [], []
+        message = None
         success = False
         with torch.inference_mode(), self._context():
             try:
@@ -447,14 +472,14 @@ class TensorChannel:
                 success = True
             finally:
                 done = ready_event(self.device)
-                self._finish_transfer(done, (locals().get("message"), tensors, works))
+                self._finish_transfer(done, (message, tensors, works))
                 if lease is not None:
                     if success:
                         message[SLOT_KEY] = [lease]
                     else:
                         self.memory_pool.retain(done, None, lease)
                 if not success and admission is not None:
-                    admission.close(value=locals().get("message"), ready=done)
+                    admission.close(value=message, ready=done)
         return ReceivedMessage(message, done if self.async_transport else None, admission)
 
     def drain(self):

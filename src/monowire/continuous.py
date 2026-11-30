@@ -117,6 +117,9 @@ class _Request:
     inflight: bool = False
     reserved_bytes: int = 0
     memory_lease: Any = None
+    admission_kwargs: dict = field(default_factory=dict)
+    estimated_bytes: int | None = None
+    estimating: bool = False
 
 
 class ContinuousScheduler:
@@ -180,8 +183,9 @@ class ContinuousScheduler:
         # A queued request owns no in-flight state. Release it before the
         # engine consumes cancellation and returns its submission credit.
         if request.future.cancelled() and self.pending.get(request.key) is request:
-            del self.pending[request.key]
-            self._release(request)
+            if not request.estimating:
+                del self.pending[request.key]
+                self._release(request)
         elif request.future.cancelled() and getattr(self.adapter, "cancellable_admission", False):
             for task, (owner, phase) in self.io_tasks.items():
                 if owner is request and phase == "admit":
@@ -202,7 +206,9 @@ class ContinuousScheduler:
         self.start()
         loop = asyncio.get_running_loop()
         future = loop.create_future()
-        request = _Request(request_id, value, future)
+        dependencies = getattr(self.adapter, "admission_dependencies", None)
+        request = _Request(request_id, value, future,
+                           admission_kwargs=dependencies(value) if dependencies else {})
         self.ids.add(request_id)
         self.pending[request_id] = request
         future.add_done_callback(lambda _: self._request_done(request))
@@ -394,11 +400,26 @@ class ContinuousScheduler:
             self.config.max_active_requests is None
             or len(self.active) < self.config.max_active_requests
         ):
+            key, candidate = next(iter(self.pending.items()))
+            if candidate.estimating:
+                break
+            if candidate.future.cancelled():
+                del self.pending[key]
+                self._release(candidate)
+                continue
             reserved = 0
             if self.config.memory_limits is not None:
-                key, candidate = next(iter(self.pending.items()))
                 try:
-                    reserved = self.adapter.estimate_request_bytes(candidate.value)
+                    reserved = candidate.estimated_bytes
+                    if reserved is None:
+                        estimate = getattr(self.adapter, "estimate_request_bytes_async", None)
+                        if estimate is not None:
+                            self._start_io(candidate, "estimate",
+                                           estimate(candidate.value, **candidate.admission_kwargs))
+                            candidate.estimating = True
+                            break
+                        reserved = self.adapter.estimate_request_bytes(candidate.value)
+                        candidate.estimated_bytes = reserved
                     if type(reserved) is not int or reserved < 1:
                         raise ValueError("Adapter must reserve a positive request byte count")
                     if (
@@ -432,20 +453,28 @@ class ContinuousScheduler:
                     )
                     break
             _, request = self.pending.popitem(last=False)
-            if request.future.cancelled():
-                self._release(request)
-                continue
             # Reserve the slot before asynchronous encoding starts. Admission,
             # denoising and decoding all count toward bounded residency.
             self.active[request.key] = request
             request.reserved_bytes = reserved
             self.resident_bytes += reserved
             self.peak_resident_bytes = max(self.peak_resident_bytes, self.resident_bytes)
-            self._start_io(request, "admit", self.adapter.admit(request.key, request.value))
+            self._start_io(request, "admit", self.adapter.admit(request.key, request.value, **request.admission_kwargs))
 
     def _complete_io(self):
         for task in [task for task in self.io_tasks if task.done()][: self.config.microbatch_size]:
             request, phase = self.io_tasks.pop(task)
+            if phase == "estimate":
+                request.estimating = False
+                try:
+                    size = task.result()
+                    if type(size) is not int or size < 1:
+                        raise ValueError("Adapter must reserve a positive request byte count")
+                    request.estimated_bytes = size
+                except (Exception, asyncio.CancelledError) as error:
+                    del self.pending[request.key]
+                    self._release(request, error)
+                continue
             try:
                 result = task.result()
                 if phase == "admit":

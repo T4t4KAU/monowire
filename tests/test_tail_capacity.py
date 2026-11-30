@@ -19,9 +19,43 @@ from monowire.models.h3.adapter import H3RequestAdapter
 from monowire.models.h3.tail import StateReception, TailUpdates
 from monowire.models.h3.update import UpdateResult
 from monowire.residency import DataHandle, RequestDataManager
+from monowire.tensor_payload import TensorParts
 
 
 class TailCapacityTests(unittest.TestCase):
+    def test_receive_error_releases_write_and_drops_failed_frame_after_completion(self):
+        from monowire.channels import ReceivedMessage
+        for failure_site in ("synchronize", "reap"):
+            with self.subTest(failure_site=failure_site):
+                manager = RequestDataManager("cpu", gpu_bytes=64, cpu_bytes=128, pinned_bytes=64)
+                manager.reserve_request("r", 128)
+                event_done = threading.Event()
+                references = []
+                def fail():
+                    raise OSError("completion failed")
+                def receive():
+                    tensor = torch.ones(16)
+                    references.append(weakref.ref(tensor))
+                    token = manager.reserve_output(64, request_id="r")
+                    event = SimpleNamespace(query=event_done.is_set,
+                                            synchronize=fail if failure_site == "synchronize" else event_done.set)
+                    return ReceivedMessage({"initial": tensor}, event, StateReception(manager, token))
+                tail = object.__new__(TailUpdates)
+                tail.device, tail.manager = "cpu", manager
+                tail.channel = SimpleNamespace(recv=receive, inflight=SimpleNamespace(reap=fail))
+                tail._receive()
+                self.assertIsInstance(tail.failure, OSError)
+                self.assertFalse(manager.writes)
+                if not event_done.is_set():
+                    self.assertEqual(manager.used["device"], 64)
+                    self.assertIsNotNone(references[0]())
+                event_done.set()
+                manager.retire_request("r")
+                manager.close()
+                gc.collect()
+                self.assertEqual(manager.used["device"], 0)
+                self.assertIsNone(references[0]())
+
     def test_idle_sender_drops_aliases_before_state_budget_is_reused(self):
         for shared_channel in (False, True):
             for retire in (False, True):
@@ -218,6 +252,56 @@ class TailCapacityTests(unittest.TestCase):
             arena.close()
         self.assertEqual(pool.used["normal"], 0)
 
+    def test_healthy_tail_wait_sends_progress_and_can_still_be_closed(self):
+        manager = RequestDataManager("cpu", gpu_bytes=32, cpu_bytes=64, pinned_bytes=32)
+        message = dict(key="r", initial=torch.ones(1), static={}, context={}, adaln_key=None,
+                       schedule={}, ticket=0, final=False, backing_bytes=16)
+        channel = SimpleNamespace(dictionary=None, admission_pending=Mock())
+        tail = SimpleNamespace(channel=channel, manager=manager, closing=threading.Event())
+        clock = [0]
+        try:
+            for closing in (False, True):
+                token = manager.reserve_output(32)
+                def heartbeat():
+                    manager.discard_output(token)
+                    if closing:
+                        tail.closing.set()
+                channel.admission_pending.side_effect = heartbeat
+                def tick():
+                    clock[0] += 200
+                    return clock[0]
+                with patch("monowire.models.h3.tail.time.monotonic", side_effect=tick):
+                    spec = _encode(message, [])
+                    if closing:
+                        with self.assertRaises(TimeoutError):
+                            TailUpdates._admit_receive(tail, spec)
+                    else:
+                        TailUpdates._admit_receive(tail, spec).close()
+                manager.retire_request("r")
+            self.assertEqual(channel.admission_pending.call_count, 2)
+        finally:
+            manager.close()
+
+    def test_sender_waits_through_capacity_heartbeats(self):
+        channel = TensorChannel(0, 1, None, None, "cpu")
+        channel.admission_protocol = True
+        for final in (True, "closing"):
+            replies = iter((None, None, final))
+            def receive(reply, **kwargs):
+                reply[0] = next(replies)
+            with (patch("torch.distributed.send_object_list"),
+                  patch("torch.distributed.recv_object_list", side_effect=receive) as recv,
+                  patch.object(channel, "_transfer") as transfer):
+                if final is True:
+                    channel.send({"payload": torch.ones(1)})
+                    transfer.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "closing"):
+                        channel.send({"payload": torch.ones(1)})
+                    transfer.assert_not_called()
+                self.assertEqual(recv.call_count, 3)
+        channel.drain()
+
     def test_receive_reserves_before_decode_and_rolls_back_failure(self):
         for fail in (False, True):
             with self.subTest(fail=fail):
@@ -253,10 +337,74 @@ class TailCapacityTests(unittest.TestCase):
                 finally:
                     manager.close()
 
+    def test_failed_receive_keeps_inflight_storage_but_not_traceback_aliases(self):
+        for phase in ("decode", "transfer"):
+            with self.subTest(phase=phase):
+                manager = RequestDataManager("cpu", gpu_bytes=64, cpu_bytes=64, pinned_bytes=64)
+                channel = TensorChannel(0, 1, None, None, "cpu", byte_capacity=128)
+                channel.admission_protocol = True
+                # Exercise all recursive container decoders on the failure path.
+                spec = _encode({"value": ([TensorParts((torch.ones(8),))],)}, [])
+                channel.receive_admission = lambda s: StateReception(
+                    manager, manager.reserve_output(_spec_bytes(s, channel.dictionary)))
+                references = []
+                done = threading.Event()
+                event = SimpleNamespace(query=done.is_set, synchronize=done.set)
+
+                def receive_metadata(values, **kwargs):
+                    values[0] = spec
+
+                def fail():
+                    try:
+                        raise OSError("receive failed after allocation")
+                    except OSError as error:
+                        raise ExceptionGroup("receive failed", [error]) from error
+
+                def decode(*args, **kwargs):
+                    value = _decode(*args, **kwargs)
+                    if isinstance(value, torch.Tensor):
+                        references.append(weakref.ref(value))
+                        if phase == "decode":
+                            fail()
+                    return value
+
+                def transfer(tensors, operation, peer, works):
+                    works.append(SimpleNamespace(tensors=tensors))
+                    fail()
+
+                tail = object.__new__(TailUpdates)
+                tail.device, tail.channel, tail.failure = torch.device("cpu"), channel, None
+                try:
+                    with (patch("monowire.channels.dist.recv_object_list", receive_metadata),
+                          patch("monowire.channels.dist.send_object_list", lambda *a, **k: None),
+                          patch("monowire.channels._decode", decode),
+                          patch("monowire.channels.ready_event", return_value=event),
+                          patch.object(channel, "_transfer", transfer)):
+                        tail._receive()
+                    self.assertIsInstance(tail.failure, ExceptionGroup)
+                    self.assertIs(tail.failure.exceptions[0], tail.failure.__cause__)
+                    self.assertEqual(str(tail.failure.__cause__), "receive failed after allocation")
+                    gc.collect()
+                    self.assertEqual(manager.used["device"], 32)
+                    self.assertTrue(all(ref() is not None for ref in references))
+                    self.assertFalse(done.is_set(), "Failure cleanup must not wait on the device")
+                    done.set()
+                    channel.inflight.reap()
+                    manager.poll()
+                    gc.collect()
+                    self.assertEqual(manager.used, {"device": 0, "host": 0})
+                    self.assertFalse(channel.inflight.pending)
+                    self.assertTrue(all(ref() is None for ref in references),
+                                    "Saved receive failure still owns retired storage")
+                finally:
+                    done.set()
+                    channel.drain()
+                    manager.close()
+
     def test_initial_admission_waits_before_latent_construction(self):
         manager = RequestDataManager("cpu", gpu_bytes=4096, cpu_bytes=4096, pinned_bytes=4096)
         blocker = manager.reserve_output(4096)
-        state = SimpleNamespace(extra={})
+        state = SimpleNamespace(extra={}, prompt={}, sampling=SimpleNamespace(extra_args={}))
         constructed = threading.Event()
         context = dict(latent_t=1, latent_h=2, latent_w=2, audio_t=1,
                        text_embeddings=torch.ones(1, 1))
@@ -272,7 +420,8 @@ class TailCapacityTests(unittest.TestCase):
             return state
 
         adapter = H3RequestAdapter(SimpleNamespace(
-            device="cpu", prepare_encode=encode, monowire_state_link=SimpleNamespace(manager=manager),
+            device="cpu", load_text_encoder=True, load_vae_encoder=True,
+            _extract_prompt=lambda prompt: ("", {}), _resolve_task=lambda *args, **kw: "t2va", prepare_encode=encode, monowire_state_link=SimpleNamespace(manager=manager),
             transformer=SimpleNamespace(arch=SimpleNamespace(time_embed_dim=1))))
 
         async def run():
@@ -300,7 +449,7 @@ class TailCapacityTests(unittest.TestCase):
     def test_cpu_backpressure_does_not_use_shutdown_deadline(self):
         manager = RequestDataManager("cpu", gpu_bytes=4096, cpu_bytes=4096, pinned_bytes=4096)
         manager.reserve_request("running", 4096)
-        state = SimpleNamespace(extra={})
+        state = SimpleNamespace(extra={}, prompt={}, sampling=SimpleNamespace(extra_args={}))
         context = dict(latent_t=1, latent_h=2, latent_w=2, audio_t=1,
                        text_embeddings=torch.ones(1, 1))
         prepared = threading.Event()
@@ -313,7 +462,8 @@ class TailCapacityTests(unittest.TestCase):
             return state
 
         adapter = H3RequestAdapter(SimpleNamespace(
-            device="cpu", prepare_encode=encode, monowire_state_link=SimpleNamespace(manager=manager),
+            device="cpu", load_text_encoder=True, load_vae_encoder=True,
+            _extract_prompt=lambda prompt: ("", {}), _resolve_task=lambda *args, **kw: "t2va", prepare_encode=encode, monowire_state_link=SimpleNamespace(manager=manager),
             transformer=SimpleNamespace(arch=SimpleNamespace(time_embed_dim=1))))
 
         async def run():
@@ -359,16 +509,68 @@ class TailCapacityTests(unittest.TestCase):
         tail.context_peak = 0
         tail.ready_leases = {}
         tail.receiver = SimpleNamespace(join=Mock(), is_alive=lambda: False)
-        sender = SimpleNamespace(submit=Mock(side_effect=OSError("feedback broken")))
+        class FailedSender:
+            def submit(self, *args, **kwargs):
+                # No Mock call history: only the error/Future may retain payloads.
+                raise OSError("feedback broken")
+
+        sender = FailedSender()
         result = UpdateResult(torch.zeros(3, 2), torch.zeros(3, 2), torch.tensor(0))
+        references = [weakref.ref(result.video), weakref.ref(result.audio)]
         future = tail.worker.submit(tail._complete, (key, 0), (0, 1, 6), {"final": False},
                                     (*leases[:2], reservation, leases[2]), result, None,
                                     {}, sender, None)
+        del result
         tail.completions = {future}
-        with self.assertRaises(ExceptionGroup):
+        with self.assertRaises(ExceptionGroup) as caught:
             tail.close()
         self.assertTrue(manager.closed)
         self.assertEqual(manager.used, {"device": 0, "host": 0})
         self.assertFalse(manager.writes)
         self.assertFalse(tail.completions)
         tail.receiver.join.assert_called_once()
+        self.assertIn("feedback broken", str(future.exception()))
+        self.assertTrue(caught.exception.exceptions)
+        gc.collect()
+        self.assertTrue(all(reference() is None for reference in references),
+                        "Failed completion retained outputs after their budget was returned")
+
+    def test_failed_update_retains_storage_until_its_event_after_clearing_traceback(self):
+        manager = RequestDataManager("cpu", gpu_bytes=256, cpu_bytes=256, pinned_bytes=256)
+        lh, sh = DataHandle("failed", "latents"), DataHandle("failed", "static")
+        manager.register_many({lh: {name: torch.ones(3, 2) for name in ("video", "audio")}, sh: {}})
+        leases, reservation = manager.acquire_many({lh: 0, sh: 0}, output_bytes=48)
+        done = threading.Event()
+        event = SimpleNamespace(query=done.is_set, synchronize=done.set)
+
+        class FailedSender:
+            def submit(self, *args, **kwargs):
+                raise OSError("feedback broken")
+
+        tail = object.__new__(TailUpdates)
+        tail.manager, tail.status_stream = manager, None
+        # A rejected update must retain its unpublished output until GPU use ends.
+        result = UpdateResult(torch.zeros(3, 2), torch.zeros(3, 2), torch.tensor(1))
+        references = [weakref.ref(result.video), weakref.ref(result.audio)]
+        worker = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = worker.submit(tail._complete, ("failed", 0), (0, 1, 6), {"final": False},
+                                   (*leases, reservation), result, event, {}, FailedSender(), None)
+            del result
+            with self.assertRaisesRegex(OSError, "feedback broken"):
+                future.result(timeout=2)
+            worker.shutdown(wait=True)
+            gc.collect()
+            self.assertIsInstance(future.exception().__context__, ValueError)
+            self.assertIn("Non-finite update", str(future.exception().__context__))
+            self.assertEqual(manager.used["device"], 96)
+            self.assertTrue(all(reference() is not None for reference in references))
+            done.set()
+            manager.poll()
+            gc.collect()
+            self.assertEqual(manager.used, {"device": 0, "host": 0})
+            self.assertTrue(all(reference() is None for reference in references))
+        finally:
+            done.set()
+            worker.shutdown(wait=True)
+            manager.close()

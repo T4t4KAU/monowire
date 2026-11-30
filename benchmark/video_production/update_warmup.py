@@ -9,7 +9,9 @@ def warmup_updates(runtime, rows, observer):
     tail = getattr(runtime.stage, "tail_updates", None)
     if tail is None or tail.config.update_kernel != "fused":
         return
-    from vllm_omni.model_executor.models.minimax_h3.encoder_processing import resolve_minimax_h3_shape
+    from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
+        resolve_minimax_h3_shape,
+    )
 
     from monowire.models.h3.update import check_status, update_latents
 

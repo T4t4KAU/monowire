@@ -3,6 +3,7 @@
 import asyncio
 import queue
 import tempfile
+import threading
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -130,6 +131,90 @@ class MemoryTests(unittest.TestCase):
 
 
 class ByteAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_delayed_byte_estimate_allows_other_dispatch_and_is_cached(self):
+        from test_continuous import Adapter, ServiceExecutor
+
+        from monowire.models.h3.adapter import H3RequestAdapter
+        from monowire.models.h3.io import CodecWorker
+
+        for outcome in ("admit", "cancel", "error"):
+            with self.subTest(outcome=outcome):
+                gate, entered = threading.Event(), threading.Event()
+                pressure = asyncio.Event()
+                sent = asyncio.Queue()
+                estimates = []
+                owner = threading.get_ident()
+                class BudgetAdapter(Adapter):
+                    estimate_request_bytes_async = H3RequestAdapter.estimate_request_bytes_async
+
+                    def estimate_request_bytes(self, value):
+                        assert threading.get_ident() != owner
+                        estimates.append(value)
+                        if value == 1:
+                            entered.set()
+                            if not gate.wait(5):
+                                raise TimeoutError("estimate stalled")
+                            if outcome == "error":
+                                raise ValueError("invalid layout")
+                        return 8
+
+                    def validate_request_reservation(self, state, reserved):
+                        assert reserved == 8
+
+                    def estimate_step_bytes(self, state):
+                        return 16
+
+                class Executor(ServiceExecutor):
+                    def can_submit_prepared(self, batch):
+                        return True
+
+                    def submit(self, batch):
+                        result = asyncio.get_running_loop().create_future()
+                        sent.put_nowait((batch[0].request_id, result))
+                        return [result]
+
+                adapter = BudgetAdapter()
+                adapter.io = CodecWorker("cpu")
+                scheduler = ContinuousScheduler(adapter, Executor(), ContinuousConfig(
+                    None, 1, 1, memory_limits=MemoryLimits(8, 900, 100)),
+                    on_event=lambda e: pressure.set() if e["event"] == "memory_backpressure" else None)
+                async def dispatched(key):
+                    request_id, future = await asyncio.wait_for(sent.get(), 2)
+                    self.assertEqual(request_id, key)
+                    return future
+                try:
+                    b = scheduler.submit("b", 2)
+                    first = await dispatched("b")
+                    a = scheduler.submit("a", 1)
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                    first.set_result(1)
+                    second = await dispatched("b")
+                    if outcome == "cancel":
+                        scheduler.cancel("a")
+                    gate.set()
+                    if outcome == "admit":
+                        await asyncio.wait_for(pressure.wait(), 2)
+                        for _ in range(4):
+                            scheduler.wakeup.set()
+                            await asyncio.sleep(0)
+                    second.set_result(2)
+                    self.assertEqual(await asyncio.wait_for(b, 2), 2)
+                    if outcome == "admit":
+                        (await dispatched("a")).set_result(1)
+                        self.assertEqual(await a, 1)
+                    elif outcome == "cancel":
+                        self.assertTrue(a.cancelled())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "invalid layout"):
+                            await a
+                    await asyncio.wait_for(scheduler.close(), 2)
+                    self.assertEqual(estimates, [2, 1])
+                    self.assertFalse(scheduler.ids)
+                    self.assertEqual(scheduler.resident_bytes, 0)
+                finally:
+                    gate.set()
+                    await adapter.io.close()
+
     async def test_mixed_size_admission_reclaims_on_finish_error_and_cancellation(self):
         admitted = []
 

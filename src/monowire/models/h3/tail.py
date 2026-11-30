@@ -9,8 +9,10 @@ import torch
 
 from ...buffers import retire_message
 from ...channels import (
+    HEARTBEAT_INTERVAL,
     SHUTDOWN_TIMEOUT,
     BufferedSender,
+    _clear_exception_frames,
     _spec_bytes,
     create_channels,
     ready_event,
@@ -89,14 +91,21 @@ class TailIngress:
                 return False
         return self.sender.queue.can_put((payload, None))
 
-    def submit(self, message, ticket, leases):
-        event = ready_event(self.device)
+    def submit_prepared(self, step, ticket):
+        payload = step.payload
+        # State is independent of the local DiT blocks. Prepared native steps
+        # carry the producer event, direct callers provide ready inputs here.
+        event = payload.pop("state_ready") if "state_ready" in payload else ready_event(self.device)
+        message = payload.pop("tail_state")
+        leases = payload.pop("data_leases")
         try:
             self.sender.submit_nowait(
                 {**message, "ticket": ticket},
                 event,
                 on_sent=lambda done: [self.manager.release(lease, event=done) for lease in leases],
             )
+            if "state" in payload:
+                payload["state"].extra.pop("monowire_data_leases", None)
         except BaseException:
             for lease in leases:
                 if not lease.closed:
@@ -161,7 +170,7 @@ class TailUpdates:
     def _admit_receive(self, spec):
         fields = dict(spec[1])
         size = _spec_bytes(spec, self.channel.dictionary)
-        if not size:
+        if "stop" in fields or "retire" in fields:
             return None
         key = fields["key"][1]
         context_size = sum(_spec_bytes(fields[name], self.channel.dictionary)
@@ -179,21 +188,24 @@ class TailUpdates:
             raise ValueError("Tail dependencies exceed host or pinned staging capacity")
         # No payload tensor exists while this receive worker waits. Actor-side
         # computation and eviction of other requests can continue independently.
-        deadline = time.monotonic() + SHUTDOWN_TIMEOUT
+        next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
         backing = None
         if "initial" in fields:
             backing = fields["backing_bytes"][1]
             if backing < 2 * latent_size + static_size + 2 * context_size:
                 raise ValueError("Tail request backing does not cover versions and step contexts")
         while True:
-            if self.closing.is_set() or time.monotonic() >= deadline:
+            if self.closing.is_set():
                 raise TimeoutError("Tail receive admission stopped before allocation")
             admitted = backing is None or self.manager.reserve_request(key, backing)
             if admitted:
                 reservation = self.manager.reserve_output(size, request_id=key)
                 if reservation is not None:
                     break
-            time.sleep(0.001)
+            if time.monotonic() >= next_heartbeat:
+                self.channel.admission_pending()
+                next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
+            self.closing.wait(0.001)
         return StateReception(self.manager, reservation)
 
     def _receive(self):
@@ -201,61 +213,69 @@ class TailUpdates:
             if torch.device(self.device).type == "cuda":
                 torch.cuda.set_device(self.device)
             while True:
-                received = self.channel.recv()
-                message = received.value
-                if received.ready is not None:
-                    received.ready.synchronize()
-                self.channel.inflight.reap()
-                if message.get("stop"):
-                    self.stopped = True
+                if self._receive_one(self.channel.recv()):
                     return
-                if "retire" in message:
-                    key = message["retire"]
-                    self.manager.retire_request(key)
-                    with self.lock:
-                        self.expected.pop(key, None)
-                        for identity in [i for i in self.contexts if i[0] == key]:
-                            _, size = self.contexts.pop(identity)
-                            self.context_bytes -= size
-                        self.errors.pop(key, None)
-                    continue
-                key, step = message["key"], message["step"]
-                try:
-                    values = {}
-                    if "initial" in message:
-                        values.update({DataHandle(key, "latents"): message["initial"],
-                                       DataHandle(key, "static"): message["static"]})
-                        with self.lock:
-                            if key in self.expected:
-                                raise ValueError("Duplicate tail request")
-                            self.expected[key] = 0
-                    context = {
-                        name: message[name]
-                        for name in ("context", "adaln_key", "schedule", "ticket", "final")
-                    }
-                    size = storage_bytes(context)
-                    handle = DataHandle(key, f"context:{step}")
-                    values[handle] = context
-                    with self.lock:
-                        if self.expected.get(key) != step or (key, step) in self.contexts:
-                            raise ValueError("Stale or duplicate tail step")
-                        self.manager.register_many(values, reservation=received.admission.reservation)
-                        self.context_bytes += size
-                        self.context_peak = max(self.context_peak, self.context_bytes)
-                        self.contexts[key, step] = (handle, size)
-                except Exception as error:
-                    with self.lock:
-                        self.errors[key] = str(error)
-                finally:
-                    if received.admission is not None:
-                        received.admission.close(value=message, ready=received.ready)
-                    retire_message(message, received.ready)
-                    # Do not keep GPU aliases in receiver locals while the next
-                    # metadata admission may evict these managed records.
-                    context = values = None
-                    del message, received
         except BaseException as error:
+            _clear_exception_frames(error)
             self.failure = error
+
+    def _receive_one(self, received):
+        try:
+            self._install_received(received)
+            return self.stopped
+        finally:
+            try:
+                if received.admission is not None:
+                    received.admission.close(value=received.value, ready=received.ready)
+            finally:
+                retire_message(received.value, received.ready)
+
+    def _install_received(self, received):
+        message = received.value
+        if received.ready is not None:
+            received.ready.synchronize()
+        self.channel.inflight.reap()
+        if message.get("stop"):
+            self.stopped = True
+            return
+        if "retire" in message:
+            key = message["retire"]
+            self.manager.retire_request(key)
+            with self.lock:
+                self.expected.pop(key, None)
+                for identity in [i for i in self.contexts if i[0] == key]:
+                    _, size = self.contexts.pop(identity)
+                    self.context_bytes -= size
+                self.errors.pop(key, None)
+            return
+        key, step = message["key"], message["step"]
+        try:
+            values = {}
+            if "initial" in message:
+                values.update({DataHandle(key, "latents"): message["initial"],
+                               DataHandle(key, "static"): message["static"]})
+                with self.lock:
+                    if key in self.expected:
+                        raise ValueError("Duplicate tail request")
+                    self.expected[key] = 0
+            context = {
+                name: message[name]
+                for name in ("context", "adaln_key", "schedule", "ticket", "final")
+            }
+            context["context_refs"] = message.get("context_refs", ())
+            size = storage_bytes(context)
+            handle = DataHandle(key, f"context:{step}")
+            values[handle] = context
+            with self.lock:
+                if self.expected.get(key) != step or (key, step) in self.contexts:
+                    raise ValueError("Stale or duplicate tail step")
+                self.manager.register_many(values, reservation=received.admission.reservation)
+                self.context_bytes += size
+                self.context_peak = max(self.context_peak, self.context_bytes)
+                self.contexts[key, step] = (handle, size)
+        except Exception as error:
+            with self.lock:
+                self.errors[key] = str(error)
 
     def ready(self, identity):
         key, step = identity
@@ -299,9 +319,21 @@ class TailUpdates:
             record_stream(context)
             record_stream(envelope["payload"])
             transformer = self.transformer
+            projection = dict(context["context"])
+            for name in context.get("context_refs", ()):
+                if name == "t_emb":
+                    projection[name] = envelope["payload"]["t_emb"]
+                elif name in ("infer_out_pos", "audio_pos"):
+                    projection[name] = leases[1].value["positions"][name]
+                elif name == "update_mask":
+                    projection[name] = leases[1].value["video"]["mask"]
+                elif name == "update_audio_mask":
+                    projection[name] = leases[1].value["audio"]["mask"]
+                else:
+                    raise ValueError(f"Unknown tail projection input {name}")
             if transformer.adaln_cache is not None:
                 transformer.adaln_cache.prepare_from_key(
-                    context["context"]["t_emb"], context["adaln_key"]
+                    projection["t_emb"], context["adaln_key"]
                 )
             timings = None
             if torch.device(self.device).type == "cuda":
@@ -309,7 +341,7 @@ class TailUpdates:
                 timings[0].record()
             with torch.profiler.record_function("monowire/tail/output_projection"):
                 video, audio = transformer.finish_transformer_forward(
-                    envelope["payload"]["hidden"], **context["context"]
+                    envelope["payload"]["hidden"], **projection
                 )
             if timings is not None:
                 timings[1].record()
@@ -361,7 +393,19 @@ class TailUpdates:
                 self.completions.remove(future)
         return len(self.completions) < 2
 
-    def _complete(self, identity, route, context, leases, result, event, envelope, sender, timings):
+    def _complete(self, *args):
+        try:
+            self._complete_update(*args)
+        except BaseException as error:
+            # Clear the exited completion/send frames before the Future stores
+            # their exception. In-flight storage remains owned by the manager
+            # and transport events, not by this traceback.
+            _clear_exception_frames(error)
+            raise
+        finally:
+            args = None
+
+    def _complete_update(self, identity, route, context, leases, result, event, envelope, sender, timings):
         key, step = identity
         value = {"video": result.video, "audio": result.audio}
         published = False

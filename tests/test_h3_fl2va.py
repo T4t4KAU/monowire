@@ -75,6 +75,10 @@ class FL2VAAdapterTests(unittest.IsolatedAsyncioTestCase):
             static_kwargs={"update_mask": mask},
             forward_kwargs=lambda **kwargs: kwargs,
         )
+        branch.img_pos_dev, branch.audio_pos_dev = branch.img_pos, branch.audio_pos
+        branch.static_kwargs.update(img_pos_info={"position_ids": branch.img_pos_dev},
+                                    img_pos_for_infer_output_info={"position_ids": branch.img_pos_dev},
+                                    audio_pos_info={"position_ids": branch.audio_pos_dev})
         return dict(
             task="t2va" if images is None else "fl2va",
             height=32,
@@ -108,12 +112,34 @@ class FL2VAAdapterTests(unittest.IsolatedAsyncioTestCase):
         link = TailIngress(None, config, "cpu")
         self.adapter.state_link = link
         state = await self.admit("managed", [7.0], "fl2va")
+        original = self.pipeline.transformer.prepare_transformer_forward
+        def with_projection_context(**inputs):
+            hidden, arguments, context = original(**inputs)
+            branch = state.extra[self.native._STEP_BRANCH]
+            return hidden, arguments, dict(context, t_emb=arguments["t_emb"],
+                                           infer_out_pos=branch.img_pos_dev.view(-1),
+                                           audio_pos=(branch.audio_pos_dev.view(-1) if state.step_index == 0
+                                                      else branch.audio_pos_dev.flip((0,))),
+                                           update_mask=branch.update_mask_dev,
+                                           update_audio_mask=branch.audio_update_mask_dev)
+        self.pipeline.transformer.prepare_transformer_forward = with_projection_context
         try:
             for step in range(2):
                 while not self.adapter.ready_to_prepare(self.adapter.prepare(state)):
                     await asyncio.sleep(0.001)
                 self.assertIsNone(state.latents)
                 prepared = self.adapter.prepare_batch([self.adapter.prepare(state)])[0]
+                message = prepared.payload["tail_state"]
+                refs = {"t_emb", "update_mask", "update_audio_mask", "infer_out_pos"}
+                self.assertEqual(set(message["context_refs"]), refs if step else refs | {"audio_pos"})
+                self.assertEqual(set(message["context"]), {"video_count", "audio_pos"} if step else {"video_count"})
+                if step:
+                    torch.testing.assert_close(message["context"]["audio_pos"], torch.tensor([1, 0]))
+                branch = state.extra[self.native._STEP_BRANCH]
+                self.assertIsNone(branch.img_pos_dev)
+                self.assertIsNone(branch.static_kwargs["audio_pos_info"]["position_ids"])
+                self.assertEqual("static" in message, step == 0)
+                self.assertIn("t_emb", prepared.payload["arguments"])
                 leases = prepared.payload["data_leases"]
                 latents, static = leases[0].value, leases[1].value
                 result = update_latents(latents, {name: torch.ones_like(value)

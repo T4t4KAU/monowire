@@ -7,8 +7,9 @@ after capacity/completion notifications. A lease pins an entire dependency set.
 
 import threading
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 
 import torch
 
@@ -20,12 +21,35 @@ def map_tensors(value, fn):
     if isinstance(value, torch.Tensor):
         return fn(value)
     if isinstance(value, dict):
-        return {key: map_tensors(item, fn) for key, item in value.items()}
-    if isinstance(value, tuple):
-        return tuple(map_tensors(item, fn) for item in value)
-    if isinstance(value, list):
-        return [map_tensors(item, fn) for item in value]
+        mapped = {}
+        for key, item in value.items():
+            mapped[key] = map_tensors(item, fn)
+        return mapped
+    if isinstance(value, (tuple, list)):
+        items = []
+        for item in value:
+            items.append(map_tensors(item, fn))
+        return tuple(items) if isinstance(value, tuple) else items
     return value
+
+
+def _copy_storage_view(tensor, *, fn, copies):
+    storage = tensor.untyped_storage()
+    key = (tensor.device, storage._cdata)
+    if key not in copies:
+        raw = torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
+            storage, 0, (storage.nbytes(),), (1,))
+        copies[key] = fn(raw)
+    copied = copies[key]
+    if copied.untyped_storage()._cdata == storage._cdata:
+        return tensor
+    result = torch.empty(0, dtype=tensor.dtype, device=copied.device).set_(
+        copied.untyped_storage(), tensor.storage_offset(), tensor.size(), tensor.stride())
+    if tensor.is_conj():
+        result = result.conj()
+    if tensor.is_neg():
+        result = result._neg_view()
+    return result
 
 
 def map_storages(value, fn):
@@ -34,27 +58,9 @@ def map_storages(value, fn):
     The ledger charges storage_bytes(), not the sum of tensor numel(). Copying
     individual views would both lose aliasing and allocate unaccounted bytes.
     """
-    copies = {}
-
-    def tensor_copy(tensor):
-        storage = tensor.untyped_storage()
-        key = (tensor.device, storage._cdata)
-        if key not in copies:
-            raw = torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
-                storage, 0, (storage.nbytes(),), (1,))
-            copies[key] = fn(raw)
-        copied = copies[key]
-        if copied.untyped_storage()._cdata == storage._cdata:
-            return tensor
-        result = torch.empty(0, dtype=tensor.dtype, device=copied.device).set_(
-            copied.untyped_storage(), tensor.storage_offset(), tensor.size(), tensor.stride())
-        if tensor.is_conj():
-            result = result.conj()
-        if tensor.is_neg():
-            result = result._neg_view()
-        return result
-
-    return map_tensors(value, tensor_copy)
+    # Keep the cache and partial containers in frame locals. After the transfer
+    # drains, traceback.clear_frames() can release them even if the error is kept.
+    return map_tensors(value, partial(_copy_storage_view, fn=fn, copies={}))
 
 
 @dataclass(frozen=True)
@@ -345,12 +351,32 @@ class RequestDataManager:
             staging.inflight = True
             reservation.inflight = True
             try:
-                future = self.worker.submit(self._initialize, values, reservation, staging, ready)
+                future = self._submit_transfer(self._initialize, values, reservation, staging, ready)
             except BaseException:
                 staging.inflight = False
                 reservation.inflight = False
                 raise
             return future
+
+    def _submit_transfer(self, operation, *args):
+        # Cancellation of a queued executor Future would skip the operation's
+        # finally block while its WorkItem still owns source tensors. Expose a
+        # non-cancellable completion promise; request cancellation must drain it.
+        completion = Future()
+        completion.set_running_or_notify_cancel()
+        submitted = self.worker.submit(operation, *args)
+
+        def completed(future):
+            try:
+                result = future.result()
+            except BaseException as error:
+                _clear_exception_frames(error)
+                completion.set_exception(error)
+            else:
+                completion.set_result(result)
+
+        submitted.add_done_callback(completed)
+        return completion
 
     def _upload_initial(self, values, ready):
         if self.stream is None:
@@ -397,6 +423,16 @@ class RequestDataManager:
             self.notify()
 
     def poll(self):
+        try:
+            self._poll()
+        except BaseException as error:
+            # A failed transfer can follow successful ones in this same poll.
+            # Their results now belong to records, not to the saved failure's
+            # frame locals or completed Futures. Pending work stays managed.
+            _clear_exception_frames(error)
+            raise
+
+    def _poll(self):
         with self.lock:
             for handle, record in [
                 *list(self.records.items()),
@@ -506,7 +542,13 @@ class RequestDataManager:
             source.readers += 1
             self.pinned_used += source.size
             self.pinned_peak = max(self.pinned_peak, self.pinned_used)
-            future = self.worker.submit(self._copy, source, location)
+            try:
+                future = self._submit_transfer(self._copy, source, location)
+            except BaseException:
+                source.readers -= 1
+                self.pinned_used -= source.size
+                self._drop(location, Replica(None, source.size, credit=credit))
+                raise
             record.pending[location] = (future, source, source.size, credit)
             future.add_done_callback(lambda _: self.notify())
             return False
@@ -616,7 +658,8 @@ class RequestDataManager:
                 reservation = self.reserve_output(size, request_id=owner)
             if reservation is None:
                 raise BufferError("Reserve space for both update input and output")
-            if (reservation not in self.writes or reservation.consumed or reservation.size != size
+            if (reservation not in self.writes or reservation.consumed or reservation.inflight
+                    or reservation.size != size
                     or (reservation.request_id is not None and reservation.request_id != handle.request_id)):
                 raise ValueError("Invalid output reservation")
             reservation.consumed = True

@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import weakref
 from collections import Counter, defaultdict
@@ -18,7 +19,7 @@ import torch
 from benchmark.video_production.analyze import compare, summarize_case
 from benchmark.video_production.profile_worker import profile_command
 from benchmark.video_production.run import validate_case
-from benchmark.video_production.telemetry import Observer, tensor_metadata, device_memory_sample
+from benchmark.video_production.telemetry import Observer, device_memory_sample, tensor_metadata
 from benchmark.video_production.workload import (
     build_workload,
     canonical_hash,
@@ -116,6 +117,55 @@ class ProductionWorkload(unittest.TestCase):
 
 
 class ProductionMemory(unittest.TestCase):
+    def test_storage_roots_are_lazy_and_rate_limited(self):
+        with tempfile.TemporaryDirectory() as directory:
+            observer = Observer(Path(directory), 0, interval=10)
+            calls = []
+            def roots():
+                calls.append(1)
+                return {"x": torch.ones(1)}
+            try:
+                observer.storage("model", roots_factory=roots)
+                self.assertFalse(calls)
+                observer.diagnostic = True
+                observer.storage("model", roots_factory=roots)
+                observer.storage("model", roots_factory=roots)
+                self.assertEqual(calls, [1])
+            finally:
+                observer.close()
+
+    def test_concurrent_upload_span_does_not_relabel_dispatch_events(self):
+        with tempfile.TemporaryDirectory() as directory:
+            observer = Observer(Path(directory), 0)
+            entered, resume = threading.Event(), threading.Event()
+
+            def upload():
+                with observer.span("upload", category="commit_probe"):
+                    entered.set()
+                    if not resume.wait(3):
+                        return
+                    observer.emit("upload_progress")
+
+            worker = threading.Thread(target=upload, name="upload-test")
+            try:
+                with observer.span("dispatch", category="dit"):
+                    worker.start()
+                    self.assertTrue(entered.wait(1))
+                    observer.emit("dispatch_progress")
+                resume.set()
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(observer.phase, "initialize")
+            finally:
+                resume.set()
+                worker.join(3)
+                observer.close()
+            events = [json.loads(line) for line in (Path(directory)/"events-rank0.jsonl").read_text().splitlines()]
+            progress = {e["event"]: e for e in events if e["event"].endswith("_progress")}
+            self.assertEqual(progress["dispatch_progress"]["phase"], "dit")
+            self.assertEqual(progress["upload_progress"]["phase"], "commit_probe")
+            self.assertNotEqual(progress["dispatch_progress"]["thread_id"], progress["upload_progress"]["thread_id"])
+
     def test_device_sample_preserves_unmatched_pids_without_attribution(self):
         nvml = SimpleNamespace(
             nvmlDeviceGetMemoryInfo=lambda _: SimpleNamespace(used=900, total=1000),
@@ -174,10 +224,10 @@ class NativeBackendContract(unittest.TestCase):
 
                 class Pipeline:
                     def parameters(self):
-                        return []
+                        raise AssertionError("clean baseline traversed parameters")
 
                     def buffers(self):
-                        return []
+                        raise AssertionError("clean baseline traversed buffers")
 
                     def _is_output_owner_rank(self):
                         return owner
@@ -646,6 +696,23 @@ class ProductionValidation(unittest.TestCase):
         self.assertTrue(all("omni_seconds_over_monowire" not in row for row in compare(summaries)))
         summaries[1]["workload_sha256"] = "a"
         self.assertEqual(compare(summaries)[0]["omni_seconds_over_monowire"], 2)
+
+    def test_comparison_uses_launcher_wall_and_does_not_mix_timing_scopes(self):
+        summaries = [dict(status="complete", backend=backend, workload_sha256="same",
+                          result=dict(ranking_eligible=True, seconds=worker,
+                                      launcher_wall_seconds=wall))
+                     for backend, worker, wall in (("monowire", 10, 20), ("omni", 20, 30))]
+        result = compare(summaries)
+        self.assertEqual(result[0]["omni_seconds_over_monowire"], 1.5)
+        self.assertEqual(result[0]["timing_scope"], "launcher_wall_seconds")
+        for item, seconds in zip(summaries, (25, 50)):
+            item["result"]["job_wall_seconds"] = seconds
+        self.assertEqual(compare(summaries)[0]["omni_seconds_over_monowire"], 2)
+        self.assertEqual(compare(summaries)[0]["timing_scope"], "job_wall_seconds")
+        for item in summaries:
+            del item["result"]["job_wall_seconds"]
+        del summaries[1]["result"]["launcher_wall_seconds"]
+        self.assertTrue(all("omni_seconds_over_monowire" not in row for row in compare(summaries)))
 
     def test_analyzer_requires_validation_and_keeps_each_rank_separate(self):
         with tempfile.TemporaryDirectory() as directory:

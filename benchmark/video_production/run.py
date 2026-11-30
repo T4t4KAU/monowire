@@ -324,6 +324,7 @@ def main():
                 status["running"] = case_dir.name
                 write_json(output / "status.json", status)
                 with (case_dir / "run.log").open("w") as log:
+                    launcher_start = time.monotonic()
                     process = subprocess.Popen(
                         command, cwd=REPO, env=env, stdout=log, stderr=log, start_new_session=True
                     )
@@ -344,9 +345,15 @@ def main():
                             time.sleep(1)
                     finally:
                         stop_process_group(process)
+                    launcher_seconds = time.monotonic() - launcher_start
                 if process.returncode:
                     raise RuntimeError(f"{case_dir.name} failed; see {case_dir / 'run.log'}")
                 validation = validate_case(case_dir, case, workload)
+                validation.update(
+                    launcher_wall_seconds=launcher_seconds,
+                    launcher_videos_per_hour=len(workload["requests"]) * 3600 / launcher_seconds,
+                    primary_timing_scope="torchrun launch through process exit; includes worker startup and cleanup",
+                )
                 write_json(case_dir / "validated.json", validation)
                 status["completed"].append(case_dir.name)
                 write_json(output / "status.json", status)

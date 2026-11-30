@@ -134,10 +134,11 @@ class TailLifecycleTests(unittest.IsolatedAsyncioTestCase):
             return state
 
         adapter = H3RequestAdapter(SimpleNamespace(
-            device="cpu", monowire_state_link=SimpleNamespace(manager=m), prepare_encode=encode,
+            device="cpu", load_text_encoder=True, load_vae_encoder=True,
+            _extract_prompt=lambda prompt: ("", {}), _resolve_task=lambda *args, **kw: "t2va", monowire_state_link=SimpleNamespace(manager=m), prepare_encode=encode,
             transformer=SimpleNamespace(arch=SimpleNamespace(time_embed_dim=1))))
         async def admit(key, value):
-            state = SimpleNamespace(request_id=key, extra={})
+            state = SimpleNamespace(request_id=key, extra={}, prompt={}, sampling=SimpleNamespace(extra_args={}))
             waiting.set()
             try:
                 return await adapter._encode_managed(state)

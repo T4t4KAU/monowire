@@ -115,8 +115,8 @@ def run(rows, options, observer):
                         warmup_updates(runtime, rows, observer)
                 observer.storage(
                     "dit_weights",
-                    weights=list(runtime.pipeline.transformer.parameters()),
-                    buffers=list(runtime.pipeline.transformer.buffers()),
+                    roots_factory=lambda: dict(weights=list(runtime.pipeline.transformer.parameters()),
+                                               buffers=list(runtime.pipeline.transformer.buffers())),
                     encoded=encoded,
                 )
                 engine = ContinuousEngine(runtime, self.config)

@@ -53,9 +53,10 @@ def run(rows, options, observer):
         if "monowire" in type(pipeline).__module__:
             raise RuntimeError("Baseline accidentally loaded the MonoWire plugin")
         observer.emit("native_pipeline", module=type(pipeline).__module__)
-        observer.storage(
-            "model_weights", weights=list(pipeline.parameters()), buffers=list(pipeline.buffers())
-        )
+        def model_storage():
+            return dict(weights=list(pipeline.parameters()), buffers=list(pipeline.buffers()))
+
+        observer.storage("model_weights", roots_factory=model_storage)
         original_prepare = pipeline.prepare_encode
         original_decode = pipeline.post_decode
 
@@ -141,8 +142,7 @@ def run(rows, options, observer):
                     )
                     observer.storage(
                         "native_request_states", states=worker.model_runner.state_cache,
-                        scheduler=scheduler, weights=list(pipeline.parameters()),
-                        buffers=list(pipeline.buffers()),
+                        scheduler=scheduler, roots_factory=model_storage,
                     )
                 del result
             torch.cuda.synchronize()

@@ -81,6 +81,33 @@ class CommitInstrumentation(unittest.TestCase):
                 stage().compute(None)
         self.assertEqual(spans, [("Adapter/prepare_batch", "prepare"), ("Stage/compute", "dit")])
 
+    def test_ingress_export_and_suffix_count_one_call_per_batch(self):
+        from monowire.models.h3.adapter import H3StageAdapter
+        modules, _, _, _ = fixture()
+        modules["monowire.models.h3.adapter"].H3StageAdapter = H3StageAdapter
+        spans = []
+        @contextmanager
+        def span(label, **kwargs):
+            spans.append((label, kwargs["category"]))
+            yield
+        transformer = SimpleNamespace(start_layer=0, end_layer=6, adaln_cache=None,
+                                      blocks=[lambda x, **kw: x + 1] * 6,
+                                      pp_group=SimpleNamespace(rank_in_group=0))
+        stage = H3StageAdapter(transformer)
+        observer = SimpleNamespace(diagnostic=False, nvtx=False, span=span)
+        args = dict(num_requests=1, rope_table=torch.ones(1))
+        with patch.dict(sys.modules, modules), patch("torch.cuda.is_available", return_value=False):
+            with instrument(observer, monowire=True):
+                for _ in range(96):
+                    item = SimpleNamespace(payload=dict(next_layer=0, hidden=torch.zeros(1, 1),
+                                                        arguments=args, adaln_key=None, entry=None))
+                    result = stage.export_requests([item])
+                    self.assertEqual(result[0]["hidden"].item(), 6)
+                self.assertEqual(spans, [("H3StageAdapter/compute", "dit")] * 96)
+                for _ in range(96):
+                    stage.compute(dict(hidden=torch.zeros(1, 1), adaln_key=None, **args))
+                self.assertEqual(spans, [("H3StageAdapter/compute", "dit")] * 192)
+
     def test_capture_gating_preserves_arguments_returns_and_restores_methods(self):
         for diagnostic, nvtx, active in (
             (False, False, False),
