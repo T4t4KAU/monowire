@@ -175,6 +175,9 @@ def parser():
     launch.add_argument("--vae-use-tiling", action=argparse.BooleanOptionalAction, default=False)
     launch.add_argument("--omni-cpu-offload", action=argparse.BooleanOptionalAction, default=True)
     launch.add_argument("--queue-policy", choices=["count", "ring", "pool"], default="count")
+    launch.add_argument("--buffer-size", type=int, default=2, help="MonoWire count queue depth")
+    launch.add_argument("--cost-bucket-ms", type=int, default=0,
+                        help="Dispatch ready DiT B1 steps by descending cost bucket within each window (0 disables)")
     launch.add_argument("--receive-prefetch", type=int, default=2)
     launch.add_argument("--diagnostic", action="store_true")
     launch.add_argument("--warmup-updates", action="store_true",
@@ -220,6 +223,7 @@ def main():
             args.tp,
             args.sp,
             args.receive_prefetch,
+            args.buffer_size,
             args.capture_count,
         )
         < 1
@@ -233,7 +237,7 @@ def main():
 
         try:
             ContinuousConfig(args.active, args.monowire_batch, args.monowire_batch,
-                             **update_options(args))
+                             cost_bucket_ms=args.cost_bucket_ms, **update_options(args))
         except ValueError as error:
             cli.error(str(error))
         if (args.encoder_replicas < 1 or args.world_size % args.encoder_replicas

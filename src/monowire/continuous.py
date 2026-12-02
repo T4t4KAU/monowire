@@ -23,6 +23,9 @@ class ContinuousConfig:
     memory_limits: MemoryLimits | DeviceMemoryLimits | None = field(default=None, kw_only=True)
     host_pending_limit: int | None = field(default=128, kw_only=True)
     queue_policy: str | None = field(default=None, kw_only=True)
+    # Zero preserves the original dispatch order. Positive widths are calibrated
+    # stage milliseconds for physical B1.
+    cost_bucket_ms: int = field(default=0, kw_only=True)
     update_location: str = field(default="ingress", kw_only=True)
     update_kernel: str = field(default="reference", kw_only=True)
     state_gpu_bytes: int | None = field(default=None, kw_only=True)
@@ -34,6 +37,10 @@ class ContinuousConfig:
         # memory_limits. Materialize the choice in configs and manifests.
         if self.queue_policy is None:
             object.__setattr__(self, "queue_policy", self.resolved_queue_policy)
+        if type(self.cost_bucket_ms) is not int or self.cost_bucket_ms < 0:
+            raise ValueError("cost_bucket_ms must be a nonnegative integer")
+        if self.cost_bucket_ms and (self.microbatch_size, self.downstream_batch_size) != (1, 1):
+            raise ValueError("Cost-bucket dispatch is calibrated for physical B1")
         if self.update_location not in {"ingress", "tail"}:
             raise ValueError("update_location must be ingress or tail")
         if self.update_kernel not in {"reference", "fused"}:
@@ -151,6 +158,9 @@ class ContinuousScheduler:
         self.active = {}  # Includes encoding, denoising and decoding.
         self.ingress = OrderedDict()  # Compatible steps awaiting prefix computation.
         self.ready = {}  # Steps grouped by cache route after prefix computation.
+        self.cost_sequence = 0
+        if self.config.cost_bucket_ms and not callable(getattr(adapter, "estimate_stage_ms", None)):
+            raise ValueError("Cost-bucket dispatch requires an adapter stage cost estimate")
         self.tasks = {}  # Dispatched DiT steps, one per request at most.
         self.io_tasks = {}  # Asynchronous admission and output decoding.
         self.ids = set()
@@ -267,7 +277,16 @@ class ContinuousScheduler:
                 raise ValueError(f"Step needs {estimate} bytes; exceeds prefix budget")
         if prepared.request_id != request.key:
             raise RuntimeError("Adapter returned the wrong request identity")
-        bucket = self.ingress.setdefault(prepared.compatibility, deque())
+        key = prepared.compatibility
+        if self.config.cost_bucket_ms:
+            cost_ms = self.adapter.estimate_stage_ms(request.state)
+            band = int(cost_ms // self.config.cost_bucket_ms)
+            # Prefer expensive bands within each arrival window. New windows
+            # cannot indefinitely overtake cheaper steps in older windows.
+            window = self.cost_sequence // (self.config.max_active_requests or 32)
+            self.cost_sequence += 1
+            key = (window, -band, key)
+        bucket = self.ingress.setdefault(key, deque())
         bucket.append((request, prepared))
         self._event("prefix_ready", request_id=request.key, step=prepared.step)
 
@@ -316,6 +335,10 @@ class ContinuousScheduler:
         """Run one ingress batch, then let dispatched work advance before the next."""
         if not self._can_prepare():
             return
+        if self.config.cost_bucket_ms:
+            # Stable within a band. The loop below can bypass an entire band
+            # whose dependencies or byte reservations are not ready.
+            self.ingress = OrderedDict(sorted(self.ingress.items(), key=lambda pair: pair[0][:2]))
         for _ in range(len(self.ingress)):
             compatibility, bucket = self.ingress.popitem(last=False)
             if isinstance(self.config.memory_limits, MemoryLimits):
@@ -352,7 +375,12 @@ class ContinuousScheduler:
                     prepared.memory_lease = getattr(request, "memory_lease", None)
                     if getattr(request, "memory_lease", None) is not None:
                         request.memory_lease.update(prepared.payload)
-                    ready = self.ready.setdefault((prepared.hit, prepared.compatibility), deque())
+                    route = (prepared.hit, prepared.compatibility)
+                    if self.config.cost_bucket_ms:
+                        # Preserve the selected order even across cache routes
+                        # and compatibility groups while the sender is full.
+                        route += (prefix_batch,)
+                    ready = self.ready.setdefault(route, deque())
                     ready.append((request, prepared))
                     self._event(
                         "ready", request_id=request.key, step=prepared.step, hit=prepared.hit

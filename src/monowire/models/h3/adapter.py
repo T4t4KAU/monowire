@@ -134,6 +134,17 @@ class H3RequestAdapter:
         branch, _ = self._state_size(state)
         return state.latents, state.timesteps, state.extra, vars(branch)
 
+    def estimate_stage_ms(self, state):
+        from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as native
+
+        branch = state.extra[native._STEP_BRANCH]
+        # Independent attention documents for real rows and the padding suffix.
+        # Linear projections and MLP process every packed row. Coefficients
+        # approximate a 7-layer RTX 6000 Ada stage, fitted on the PP8 B1 trace.
+        used = branch.used_len
+        padding = branch.seq_len - used
+        return 1.236e-6 * (used**2 + padding**2) + 0.05990 * branch.seq_len
+
     def estimate_step_bytes(self, state):
         branch, size = self._state_size(state)
         return int(size + 2 * branch.seq_len * 5376 * 2 + 1024**2)

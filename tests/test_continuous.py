@@ -71,6 +71,50 @@ class Adapter:
 
 
 class ContinuousTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cost_buckets_dispatch_ready_steps_without_waiting_for_a_band(self):
+        from monowire.continuous import _Request
+
+        blocked = {"long"}
+        costs = {"short": 110, "medium0": 410, "long": 810, "medium1": 480,
+                 "later_short": 50, "later_long": 1050}
+
+        class CostAdapter(Adapter):
+            def estimate_stage_ms(self, state):
+                return costs[state["key"]]
+
+            def ready_to_prepare(self, prepared):
+                return prepared.request_id not in blocked
+
+        order = []
+
+        class RecordingExecutor(ServiceExecutor):
+            def submit(self, batch):
+                order.extend(step.request_id for step in batch)
+                return [asyncio.get_running_loop().create_future() for step in batch]
+
+        scheduler = ContinuousScheduler(CostAdapter(), RecordingExecutor(),
+                                       ContinuousConfig(4, 1, 1, cost_bucket_ms=200))
+        for key in costs:
+            future = asyncio.get_running_loop().create_future()
+            state = await scheduler.adapter.admit(key, 1)
+            scheduler._prepare(_Request(key, None, future, state))
+        # Hold two prepared batches before dispatch to exercise sender backpressure.
+        scheduler._prepare_batch()
+        scheduler._prepare_batch()
+        scheduler._dispatch()
+        self.assertEqual(order, ["medium0", "medium1"])
+        blocked.clear()
+        for _ in range(4):
+            scheduler._prepare_batch()
+            scheduler._dispatch()
+        self.assertEqual(order, ["medium0", "medium1", "long", "short", "later_long", "later_short"])
+
+    def test_cost_configuration(self):
+        with self.assertRaisesRegex(ValueError, "physical B1"):
+            ContinuousConfig(4, 2, 2, cost_bucket_ms=100)
+        with self.assertRaisesRegex(ValueError, "nonnegative"):
+            ContinuousConfig(4, 1, 1, cost_bucket_ms=-1)
+
     async def test_blocked_sender_allows_bounded_prefix_lookahead(self):
         batches = []
         first, second = asyncio.Event(), asyncio.Event()
