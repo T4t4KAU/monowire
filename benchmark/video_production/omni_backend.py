@@ -19,6 +19,8 @@ def run(rows, options, observer):
     from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
     by_id = {r["id"]: r for r in rows}
+    selective = options.omni_cpu_offload and getattr(options, "omni_offload_policy", "legacy") == "text-encoder"
+    offload = {"mode": "module", "components": ["text_encoder"]} if selective else None
     config = OmniDiffusionConfig.from_kwargs(
         model=options.model,
         model_class_name="MiniMaxH3Pipeline",
@@ -36,7 +38,8 @@ def run(rows, options, observer):
         cache_backend="none",
         step_execution=True,
         max_num_seqs=options.omni_batch,
-        enable_cpu_offload=options.omni_cpu_offload,
+        enable_cpu_offload=options.omni_cpu_offload and not selective,
+        diffusion_offload_config=offload,
         diffusion_attention_backend="FLASH_ATTN",
         model_loaded={"text_encoder": True, "vae_encoder": True, "vae_decoder": True},
     )
@@ -52,7 +55,9 @@ def run(rows, options, observer):
         pipeline = worker.model_runner.pipeline
         if "monowire" in type(pipeline).__module__:
             raise RuntimeError("Baseline accidentally loaded the MonoWire plugin")
-        observer.emit("native_pipeline", module=type(pipeline).__module__)
+        observer.emit("native_pipeline", module=type(pipeline).__module__,
+                      offload_policy=offload or ("legacy" if options.omni_cpu_offload else "none"))
+        verify_residency = os.environ.get("MONOWIRE_VERIFY_OMNI_RESIDENCY") == "1" and selective
         def model_storage():
             return dict(weights=list(pipeline.parameters()), buffers=list(pipeline.buffers()))
 
@@ -71,10 +76,23 @@ def run(rows, options, observer):
             return result
 
         def decode(state, **kwargs):
+            nonlocal verify_residency
             with observer.span("decode_request", request_id=state.request_id):
                 result = original_decode(state, **kwargs)
                 if result.error:
                     raise RuntimeError(result.error)
+                if verify_residency:
+                    placement = {}
+                    for name in ("transformer", "video_vae", "audio_vae"):
+                        sizes = {}
+                        for param in getattr(pipeline, name).parameters():
+                            dev = param.device.type
+                            sizes[dev] = sizes.get(dev, 0) + param.numel() * param.element_size()
+                        placement[name] = sizes
+                    observer.emit("post_decode_parameter_bytes", components=placement)
+                    if any(not p.get("cuda") or sum(p.values()) != p["cuda"] for p in placement.values()):
+                        raise RuntimeError(f"Unexpected post-decode weight placement: {placement}")
+                    verify_residency = False
                 if pipeline._is_output_owner_rank():
                     result.output = observer.consume(
                         state.request_id, result.output, by_id[state.request_id]

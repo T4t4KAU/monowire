@@ -173,6 +173,8 @@ def parser():
         help="Native H3 VAE tile parallelism: 1 or world size",
     )
     launch.add_argument("--vae-use-tiling", action=argparse.BooleanOptionalAction, default=False)
+    launch.add_argument("--omni-offload-policy", choices=["text-encoder", "legacy"], default="text-encoder",
+                        help="With CPU offload, select text encoder only or the legacy full topology")
     launch.add_argument("--omni-cpu-offload", action=argparse.BooleanOptionalAction, default=True)
     launch.add_argument("--queue-policy", choices=["count", "ring", "pool"], default="count")
     launch.add_argument("--buffer-size", type=int, default=2, help="MonoWire count queue depth")
