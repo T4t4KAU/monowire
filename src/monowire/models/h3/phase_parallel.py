@@ -14,11 +14,25 @@ class StageParallelConfig:
     mode: str = "single"
     ranks: tuple[int, ...] = (0,)
     stage_layers: tuple[int, ...] | None = None
+    replicas: int = 1
+
+    @property
+    def pp_size(self):
+        return len(self.ranks) // self.replicas
+
+    @property
+    def rank_groups(self):
+        width = 1 if self.mode == "dp" else self.pp_size
+        return tuple(self.ranks[i:i + width] for i in range(0, len(self.ranks), width))
 
     def __post_init__(self):
         object.__setattr__(self, "ranks", tuple(self.ranks))
         if self.stage_layers is not None:
             object.__setattr__(self, "stage_layers", tuple(self.stage_layers))
+        if type(self.replicas) is not int or self.replicas < 1 or len(self.ranks) % self.replicas:
+            raise ValueError("replicas must evenly divide the phase ranks")
+        if self.replicas > 1 and (self.mode != "pp" or self.pp_size < 2):
+            raise ValueError("Replicated PP requires at least two ranks per pipeline")
         if self.mode not in {"single", "pp", "dp"}:
             raise ValueError(f"Unsupported parallel mode: {self.mode!r}; use single, pp or dp")
         if not self.ranks or any(type(r) is not int or r < 0 for r in self.ranks):
@@ -76,6 +90,8 @@ class PhaseParallelConfig:
             stage = getattr(value, name)
             if not isinstance(stage, StageParallelConfig):
                 raise ValueError(f"{name} must be a StageParallelConfig")
+            if name not in {"encoder", "denoiser"} and stage.replicas != 1:
+                raise ValueError("Replicated PP is supported for Qwen and DiT only")
             if max(stage.ranks) >= world_size:
                 raise ValueError(f"{name} rank is outside the worker world")
             if name in {"decoder", "media_encoder"}:
@@ -92,7 +108,7 @@ class PhaseParallelConfig:
             replace(
                 enc,
                 stage_layers=encoder_partition(
-                    len(enc.ranks) if enc.mode == "pp" else 1, enc.stage_layers
+                    enc.pp_size if enc.mode == "pp" else 1, enc.stage_layers
                 ),
             )
             if enc.mode != "dp"
@@ -100,7 +116,7 @@ class PhaseParallelConfig:
         )
         dit = value.denoiser
         if topology is not None:
-            if topology.world_size != world_size or topology.ingress_replicas != 1:
+            if topology.world_size != dit.pp_size or topology.ingress_replicas != 1:
                 raise ValueError("Phased H3 requires one DiT ingress and all worker ranks")
             if dit.stage_layers is not None and dit.stage_layers != topology.stage_layers:
                 raise ValueError("Conflicting DiT layer partitions")
@@ -108,7 +124,7 @@ class PhaseParallelConfig:
         if dit.stage_layers is not None:
             layers = dit.stage_layers
             if (
-                len(layers) != world_size
+                len(layers) != dit.pp_size
                 or any(type(n) is not int or n < 1 for n in layers)
                 or sum(layers) != 50
             ):
@@ -118,6 +134,8 @@ class PhaseParallelConfig:
         return replace(value, encoder=enc, denoiser=dit)
 
     def validate_overlap(self):
+        if self.encoder.replicas > 1:
+            raise ValueError("Rolling encoder/DiT overlap requires one Qwen PP replica")
         if self.encoder.mode != "pp" or len(self.encoder.ranks) <= 1:
             raise ValueError("overlap_encoder_dit requires Qwen pipeline parallelism")
         if self.encoder.ranks != self.denoiser.ranks:

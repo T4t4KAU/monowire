@@ -95,6 +95,44 @@ def distributed_phases(rank, store):
         else:
             assert result is None
 
+        engine.phase_parallel = PhaseParallelConfig.resolve(
+            4, {"encoder": {"mode": "pp", "ranks": "all", "replicas": 2}}
+        )
+        placement = engine.phase_parallel.encoder
+        assert placement.stage_layers == (25, 25)
+        for members in placement.rank_groups:
+            pair = dist.new_group(ranks=list(members), backend="gloo")
+            if rank in members:
+                local_pair = pair
+
+        class ReplicatedStage(Stage):
+            def first(self, ids, kwargs):
+                assert rank in (0, 2)
+                return ids[:, None].repeat(1, 8).to(torch.bfloat16), torch.zeros(
+                    (3, 1, len(ids)), dtype=torch.long
+                )
+
+            def continuation(self, hidden, positions):
+                assert rank in (1, 3)
+                return hidden + rank
+
+        engine._encode_text_local = lambda rows, lens: run_encoder_pipeline(
+            ReplicatedStage(), rows, lens, local_pair, local_pair, hidden_dim=8
+        )
+        try:
+            for lens in (lengths, [2], []):
+                rows = [torch.arange(n) + i * 10 for i, n in enumerate(lens)]
+                result = engine._encode_text([(t, {}) for t in rows] if rank == 0 else None, lens)
+                if rank == 0:
+                    assert len(result) == len(rows)
+                    for i, (value, tensor) in enumerate(zip(result, rows)):
+                        expected = tensor[:, None].repeat(1, 8) + (1 if i % 2 == 0 else 3)
+                        torch.testing.assert_close(value, expected.to(torch.bfloat16))
+                else:
+                    assert result is None
+        finally:
+            dist.destroy_process_group(local_pair)
+
         # Encoder request DP uses singleton communicators, never the DiT group.
         singleton_groups = []
         for member in (1, 3):

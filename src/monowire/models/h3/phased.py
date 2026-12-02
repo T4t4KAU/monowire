@@ -56,6 +56,8 @@ class PhasedH3Engine:
             from ...topology import PipelineTopology
 
             topology = PipelineTopology(self.phase_parallel.denoiser.stage_layers)
+        if self.phase_parallel.denoiser.replicas > 1:
+            raise ValueError("Replicated DiT requires replica request dispatch")
         self.overlap_encoder_dit = overlap_encoder_dit
         self.overlap_dit_decoder = overlap_dit_decoder
         if getattr(config, "memory_limits", None) is not None and overlap_encoder_dit:
@@ -154,7 +156,10 @@ class PhasedH3Engine:
             model=self.model,
             model_class_name="MiniMaxH3Pipeline",
             trust_remote_code=self.trust_remote_code,
-            parallel_config=DiffusionParallelConfig(pipeline_parallel_size=self.pp_size),
+            parallel_config=DiffusionParallelConfig(
+                pipeline_parallel_size=self.phase_parallel.denoiser.pp_size,
+                data_parallel_size=self.phase_parallel.denoiser.replicas,
+            ),
             enforce_eager=True,
             cache_backend="none",
             step_execution=True,
@@ -177,13 +182,15 @@ class PhasedH3Engine:
         )
         from vllm_omni.diffusion.distributed.parallel_state import get_world_group
 
+        self.worker.monowire_dit_replicas = self.phase_parallel.denoiser.replicas
         world = get_world_group()
         self.cpu_group, self.device_group = world.cpu_group, world.device_group
+        if self.phase_parallel.denoiser.replicas > 1:
+            self.worker.monowire_replica_world = self.cpu_group
         self.encoder_cpu_group, self.encoder_device_group = self.cpu_group, self.device_group
         encoder = self.phase_parallel.encoder
-        if encoder.mode != "pp" or encoder.ranks != tuple(range(self.pp_size)):
-            members = [encoder.ranks] if encoder.mode != "dp" else [(r,) for r in encoder.ranks]
-            for ranks in members:
+        if encoder.rank_groups != (tuple(range(self.pp_size)),) or encoder.mode != "pp":
+            for ranks in encoder.rank_groups:
                 cpu = dist.new_group(ranks=list(ranks), backend="gloo")
                 device = dist.new_group(ranks=list(ranks), backend="nccl")
                 if self.rank in ranks:
@@ -337,6 +344,13 @@ class PhasedH3Engine:
 
     def _encode_text(self, inputs, lengths, *, on_output=None, on_ready=None):
         encoder = self.phase_parallel.encoder
+        if encoder.replicas > 1:
+            if on_output is not None or on_ready is not None:
+                raise ValueError("Rolling handoff requires one Qwen PP replica")
+            from .phase_dispatch import encode_replicas
+
+            return encode_replicas(inputs, lengths, self._encode_text_local, encoder.rank_groups,
+                                   self.cpu_group)
         if encoder.mode == "pp" and encoder.ranks == tuple(range(self.pp_size)):
             return self._encode_text_local(inputs, lengths, on_output=on_output, on_ready=on_ready)
         if on_output is not None or on_ready is not None:
@@ -959,7 +973,7 @@ def create_phased_engine(
     validate_runtime(pp_size)
     if int(os.environ.get("WORLD_SIZE", "1")) != pp_size:
         raise ValueError("Launch one torchrun process per pipeline stage")
-    if topology is not None and (topology.world_size != pp_size or topology.ingress_replicas != 1):
+    if topology is not None and (topology.world_size != phase_parallel.denoiser.pp_size or topology.ingress_replicas != 1):
         raise ValueError("Phased H3 currently requires one ingress and pp_size GPUs")
     root = Path(model)
     if root.name not in {"FL2VA", "Ref2VA"} or not (root / "model_index.json").is_file():
