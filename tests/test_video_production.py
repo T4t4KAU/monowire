@@ -469,9 +469,11 @@ class MonoWireBackendContract(unittest.TestCase):
 
         test = self
 
-        class Phased:
+        from monowire.models.h3.phased import PhasedH3Engine
+
+        class Phased(PhasedH3Engine):
             def __init__(self, model, **kwargs):
-                self.model = model
+                super().__init__(model, **kwargs)
                 self.rank, self.phase_events, self.config = 0, [], kwargs["config"]
                 self.worker = SimpleNamespace(
                     od_config=None, device="cpu", model_runner=SimpleNamespace(pipeline=None)

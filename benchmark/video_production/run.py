@@ -84,22 +84,24 @@ def validate_case(output, case, workload):
         raise RuntimeError("Native rank-0 output validation incomplete or duplicate output owner")
     # Actual executed request steps, not predicted cost or scheduler admission counts.
     seen_steps = {r["id"]: [] for r in workload["requests"]}
-    with (output / "events-rank0.jsonl").open() as stream:
-        for line in stream:
-            event = json.loads(line)
-            pairs = []
-            if case["backend"] == "monowire" and event["event"] == "monowire_scheduler":
-                value = event["values"]
-                if value["event"] == "prefix_dispatched":
-                    pairs = [
-                        (workload["requests"][int(key)]["id"], step)
-                        for key, step in value["requests"]
-                    ]
-            elif case["backend"] == "omni" and event["event"] == "host_range":
-                if event["name"] == "MiniMaxH3Pipeline/denoise_step":
-                    pairs = zip(event["ids"], event["steps"], strict=True)
-            for key, step in pairs:
-                seen_steps[key].append(step)
+    replicas = case.get("dit_replicas", 1) if case["backend"] == "monowire" else 1
+    for ingress in range(0, case["world_size"], case["world_size"] // replicas):
+        with (output / f"events-rank{ingress}.jsonl").open() as stream:
+            for line in stream:
+                event = json.loads(line)
+                pairs = []
+                if case["backend"] == "monowire" and event["event"] == "monowire_scheduler":
+                    value = event["values"]
+                    if value["event"] == "prefix_dispatched":
+                        pairs = [
+                            (workload["requests"][int(key)]["id"], step)
+                            for key, step in value["requests"]
+                        ]
+                elif case["backend"] == "omni" and event["event"] == "host_range":
+                    if event["name"] == "MiniMaxH3Pipeline/denoise_step":
+                        pairs = zip(event["ids"], event["steps"], strict=True)
+                for key, step in pairs:
+                    seen_steps[key].append(step)
     for row in workload["requests"]:
         if sorted(seen_steps[row["id"]]) != list(range(row["steps"])):
             raise RuntimeError(f"Missing/duplicate denoising steps: {row['id']}")
@@ -150,6 +152,8 @@ def parser():
     )
     launch.add_argument("--repeats", type=int, default=1)
     launch.add_argument("--world-size", type=int, default=8)
+    launch.add_argument("--encoder-replicas", type=int, default=1)
+    launch.add_argument("--dit-replicas", type=int, default=1)
     launch.add_argument("--layers", type=int, nargs="+", default=[6, 7, 7, 6, 6, 6, 6, 6])
     launch.add_argument("--active", type=int, default=32, help="MonoWire logical Active")
     launch.add_argument("--monowire-batch", type=int, default=1)
@@ -232,10 +236,13 @@ def main():
                              **update_options(args))
         except ValueError as error:
             cli.error(str(error))
-        if len(args.layers) != args.world_size or sum(args.layers) != 50 or min(args.layers) < 1:
+        if (args.encoder_replicas < 1 or args.world_size % args.encoder_replicas
+                or (args.encoder_replicas > 1 and args.world_size // args.encoder_replicas < 2)):
+            cli.error("Encoder replicas must split the workers into equal PP groups of at least two")
+        if args.dit_replicas < 1 or len(args.layers) * args.dit_replicas != args.world_size or sum(args.layers) != 50 or min(args.layers) < 1:
             cli.error("MonoWire requires a positive 50-layer partition over all workers")
-        if args.monowire_batch > args.active:
-            cli.error("MonoWire batch cannot exceed Active")
+        if args.active % args.dit_replicas or args.monowire_batch > args.active // args.dit_replicas:
+            cli.error("Active must divide evenly across replicas and fit a local batch")
         if args.queue_policy != "count" and args.monowire_batch != 1:
             cli.error("ring/pool currently require BS1")
     if args.backend in {"omni", "both"} and args.tp * args.sp != args.world_size:

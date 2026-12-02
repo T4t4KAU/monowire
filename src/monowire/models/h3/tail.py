@@ -33,9 +33,10 @@ def make_manager(device, config, *, pool=None):
     )
 
 
-def create_state_channels(topology, device, config, *, pool=None):
+def create_state_channels(topology, device, config, *, pool=None, replicas=1):
     # Separate communicators even for PP2, whose ordinary forward edge is also 0->1.
     side = SimpleNamespace(
+        world_size=topology.world_size,
         edges=[(0, topology.world_size - 1)],
         ingress_replicas=1,
         buffer_size=topology.buffer_size,
@@ -43,7 +44,7 @@ def create_state_channels(topology, device, config, *, pool=None):
         # contiguous wire copy as well as its source tensors.
         buffer_bytes=2 * config.state_gpu_bytes,
     )
-    channels = create_channels(side, device, async_transport=True)
+    channels = create_channels(side, device, async_transport=True, replicas=replicas)
     for channel in channels.values():
         channel.wire_memory_pool = pool
         channel.admission_protocol = True
@@ -141,7 +142,7 @@ class TailIngress:
 class TailUpdates:
     """Only project() executes model code, on the existing stage actor thread."""
 
-    def __init__(self, transformer, channel, config, *, pool=None):
+    def __init__(self, transformer, channel, config, *, pool=None, start_receiver=True):
         self.transformer, self.channel, self.config = transformer, channel, config
         self.device = transformer.pp_group.device
         self.manager = make_manager(self.device, config, pool=pool)
@@ -165,7 +166,8 @@ class TailUpdates:
         self.closing = threading.Event()
         self.channel.receive_admission = self._admit_receive
         self.receiver = threading.Thread(target=self._receive, daemon=True)
-        self.receiver.start()
+        if start_receiver:
+            self.receiver.start()
 
     def _admit_receive(self, spec):
         fields = dict(spec[1])
@@ -506,7 +508,8 @@ class TailUpdates:
                 errors.append(error)
 
         attempt(self.drain_completions)
-        self.receiver.join(timeout=SHUTDOWN_TIMEOUT)
+        if self.receiver.ident is not None:
+            self.receiver.join(timeout=SHUTDOWN_TIMEOUT)
         if self.receiver.is_alive():
             errors.append(TimeoutError("Tail state receiver did not stop"))
         for leases in self.ready_leases.values():

@@ -489,6 +489,16 @@ class TailCapacityTests(unittest.TestCase):
         finally:
             manager.close()
 
+    def test_close_before_replica_service_starts(self):
+        channel = SimpleNamespace()
+        config = SimpleNamespace(state_gpu_bytes=256, state_cpu_bytes=256, state_pinned_bytes=256)
+        tail = TailUpdates(SimpleNamespace(pp_group=SimpleNamespace(device="cpu")), channel,
+                           config, start_receiver=False)
+        self.assertIsNone(tail.receiver.ident)
+        tail.close()
+        self.assertTrue(tail.manager.closed)
+        self.assertFalse(tail.receiver.is_alive())
+
     def test_failed_feedback_still_retires_and_closes_all_state(self):
         manager = RequestDataManager("cpu", gpu_bytes=256, cpu_bytes=256, pinned_bytes=256)
         key = "failed"
@@ -508,7 +518,7 @@ class TailCapacityTests(unittest.TestCase):
         tail.contexts = {}
         tail.context_peak = 0
         tail.ready_leases = {}
-        tail.receiver = SimpleNamespace(join=Mock(), is_alive=lambda: False)
+        tail.receiver = SimpleNamespace(ident=1, join=Mock(), is_alive=lambda: False)
         class FailedSender:
             def submit(self, *args, **kwargs):
                 # No Mock call history: only the error/Future may retain payloads.

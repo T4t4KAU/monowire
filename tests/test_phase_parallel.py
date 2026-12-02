@@ -29,6 +29,86 @@ def distributed_phases(rank, store):
     )
     group = dist.new_group(ranks=[1, 3], backend="gloo")
     try:
+        from monowire.channels import close_channels, create_channels
+        from monowire.models.h3.replica_dispatch import replica_dispatch
+        from monowire.models.h3.runtime import H3Runtime
+
+        # A local preparation failure must stop every rank before edge creation.
+        worker = SimpleNamespace(monowire_replica_world=dist.group.WORLD)
+        def prepare(*_):
+            if rank == 2:
+                raise MemoryError("injected")
+
+        try:
+            with patch.object(H3Runtime, "_prepare_local", prepare):
+                H3Runtime(worker, SimpleNamespace(memory_limits=None))
+        except RuntimeError as exc:
+            assert "rank 2: MemoryError: injected" in str(exc)
+        else:
+            raise AssertionError("A peer continued into channel creation")
+        topo = PipelineTopology((25, 25))
+        channels = create_channels(topo, "cpu", replicas=2)
+        try:
+            for (src, dst), channel in channels.items():
+                assert (channel.source, channel.destination) == (rank // 2 * 2 + src, rank // 2 * 2 + dst)
+            local = rank % 2
+            if local == 0:
+                channels[0, 1].send({"origin": torch.tensor(rank)})
+                assert channels[1, 0].recv().value["origin"].item() == rank
+            else:
+                message = channels[0, 1].recv().value
+                assert message["origin"].item() == rank - 1
+                channels[1, 0].send(message)
+            with replica_dispatch(list(range(12)) if rank == 0 else None, dist.group.WORLD) as (call, broker):
+                if rank in (0, 2):
+                    first = call(None)
+                dist.barrier()
+                if rank in (0, 2):
+                    item = first
+                    while item is not None:
+                        i, value = item
+                        call(SimpleNamespace(request_id=str(i), value=value, owner=rank))
+                        item = call(None)
+                dist.barrier()
+                if broker:
+                    assert [broker.outputs[i].value for i in range(12)] == list(range(12))
+                    assert {v.owner for v in broker.outputs.values()} == {0, 2}
+        finally:
+            close_channels(channels)
+
+        # Lose the reply at the remote ingress after receiving its condition.
+        # Every rank must finish the phase with the same failed claim.
+        from monowire.models.h3 import replica_dispatch as dispatch_module
+        from monowire.models.h3.phase_completion import complete_phase
+
+        with patch.dict("os.environ", MONOWIRE_REPLICA_IO_TIMEOUT="0.4"):
+            with replica_dispatch(["condition"] if rank == 0 else None, dist.group.WORLD) as (client, broker):
+                def stalled_claim():
+                    if rank != 2:
+                        return
+                    write = dispatch_module.write
+
+                    def stall_ack(stream, message):
+                        if type(message) is int:
+                            # Give the server time to expire this claim before reading.
+                            time.sleep(0.6)
+                            dispatch_module.receive(stream)
+                        write(stream, message)
+
+                    with patch.object(dispatch_module, "write", stall_ack):
+                        client(None)
+
+                try:
+                    complete_phase(stalled_claim)
+                except RuntimeError as exc:
+                    assert "rank 2" in str(exc)
+                else:
+                    raise AssertionError("Stalled replica escaped the phase failure")
+                if rank == 0:
+                    assert broker.inputs == ["condition"]
+                    assert broker.owners == {0: 2}
+                    with unittest.TestCase().assertRaises(RuntimeError):
+                        client(None)
         # DP excludes ingress; uneven and empty shards must preserve order.
         for values in (list(range(7)), [4], []):
 
@@ -285,6 +365,79 @@ class PhaseParallelTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requires Qwen"):
                 value.validate_overlap()
         PhaseParallelConfig.resolve(4).validate_overlap()
+
+    def test_stalled_remote_claim_aborts_broker_and_releases_data(self):
+        import pickle
+        import socket
+        import socketserver
+        import threading
+        import weakref
+
+        from monowire.models.h3.replica_dispatch import Handler, RequestBroker, receive, write
+
+        tensor = torch.ones(4)
+        ref = weakref.ref(tensor)
+        broker = RequestBroker([tensor])
+        del tensor
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "broker")
+            with socketserver.UnixStreamServer(path, Handler) as server:
+                server.io_timeout = 0.25
+                server.broker = broker
+                thread = threading.Thread(target=server.handle_request, daemon=True)
+                thread.start()
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.settimeout(5)
+                    sock.connect(path)
+                    with sock.makefile("rwb") as stream:
+                        write(stream, (2, "claim", None))
+                        self.assertEqual(receive(stream)[0], 0)
+                        self.assertIsNotNone(ref())
+                        ok, reason = pickle.load(stream)
+                        self.assertFalse(ok)
+                        self.assertIn("rank 2 claiming request 0", reason)
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+        with self.assertRaisesRegex(RuntimeError, "claiming request 0"):
+            broker.dispatch(0, "claim")
+        broker.close()
+        self.assertIsNone(ref())
+
+    def test_only_confirmed_owner_can_publish(self):
+        from monowire.models.h3.replica_dispatch import RequestBroker
+
+        broker = RequestBroker(["condition"])
+        self.assertEqual(broker.dispatch(4, "claim"), (0, "condition"))
+        output = SimpleNamespace(request_id="0")
+        with self.assertRaisesRegex(ValueError, "Invalid publish"):
+            broker.dispatch(4, "publish", output)
+        broker.dispatch(4, "ack", 0)
+        self.assertIsNone(broker.inputs[0])
+        with self.assertRaisesRegex(ValueError, "does not own"):
+            broker.dispatch(0, "publish", output)
+        broker.dispatch(4, "publish", output)
+        with self.assertRaisesRegex(ValueError, "does not own"):
+            broker.dispatch(4, "publish", output)
+        self.assertEqual(broker.results(), [output])
+
+    def test_two_pp4_replicas_split_job_capacity(self):
+        from monowire.continuous import ContinuousConfig
+
+        engine = PhasedH3Engine(
+            "FL2VA", pp_size=8, cache=None, topology=None, encoder_stage_layers=None,
+            trust_remote_code=False,
+            config=ContinuousConfig(max_active_requests=32, microbatch_size=1, downstream_batch_size=1,
+                                    update_location="tail", state_gpu_bytes=4000,
+                                    state_cpu_bytes=32000, state_pinned_bytes=256),
+            phase_parallel={"denoiser": {"mode": "pp", "ranks": "all", "replicas": 2,
+                                         "stage_layers": [13, 13, 12, 12]}},
+        )
+        self.assertEqual(engine.phase_parallel.encoder.pp_size, 8)
+        self.assertEqual(engine.topology.world_size, 4)
+        self.assertEqual(engine.config.max_active_requests, 16)
+        self.assertEqual(engine.config.state_cpu_bytes, 16000)
+        self.assertEqual(engine.config.state_pinned_bytes, 128)
+        self.assertEqual(engine.config.state_gpu_bytes, 4000)
 
     def test_all_card_decoder_resolves_launch_size(self):
         for world in (1, 4, 8):

@@ -40,7 +40,7 @@ def summarize_case(path):
                     )
                 elif kind == "omni_batch" and rank == 0:
                     batches[str(event["batch"])] += 1
-                elif kind == "monowire_scheduler" and rank == 0:
+                elif kind == "monowire_scheduler":
                     value = event["values"]
                     if value["event"] == "prefix_dispatched":
                         batches[str(len(value["requests"]))] += 1

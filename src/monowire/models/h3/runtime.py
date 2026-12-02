@@ -18,10 +18,73 @@ from .adapter import H3RequestAdapter, H3StageAdapter
 from .validation import validate_runtime
 
 
+@contextmanager
+def dit_startup(worker, phase):
+    """Agree on local readiness before the next collective or service loop."""
+    group = getattr(worker, "monowire_replica_world", None)
+    if group is None:
+        yield
+        return
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = f"rank {dist.get_rank()}: {type(exc).__name__}: {exc}"
+    errors = [None] * dist.get_world_size(group)
+    dist.all_gather_object(errors, error, group=group)
+    if any(errors):
+        raise RuntimeError(f"DiT {phase} failed: " + "; ".join(e for e in errors if e))
+
+
 class H3Runtime:
+    _unstarted_tail = None
+
     def __init__(self, worker, config, *, channels=None):
         self.worker = worker
         self.config = config
+        with dit_startup(worker, "local preparation"):
+            self._prepare_local(worker, config)
+        limits = config.memory_limits
+        replicas = getattr(worker, "monowire_dit_replicas", 1)
+        self.channels = (
+            channels
+            if channels is not None
+            else create_channels(
+                self.topology,
+                self.pipeline.device,
+                async_transport=config.async_transport,
+                memory_pool=self.memory_pool, replicas=replicas,
+            )
+        )
+        self.on_stage_event = None
+        self.state_channels = None
+        self.state_link = None
+        if config.update_location == "tail":
+            from .tail import TailIngress, TailUpdates, create_state_channels
+
+            self.state_channels = create_state_channels(
+                self.topology, self.pipeline.device, config, pool=self.memory_pool, replicas=replicas)
+            last = self.topology.world_size - 1
+            try:
+                with dit_startup(worker, "tail setup"):
+                    if self.rank == 0:
+                        self.state_link = TailIngress(self.state_channels[0, last], config, self.pipeline.device)
+                        self.stage.state_link = self.state_link
+                        self.pipeline.monowire_state_link = self.state_link
+                    elif self.rank == last:
+                        self.stage.tail_updates = TailUpdates(self.stage.transformer,
+                                                              self.state_channels[0, last], config,
+                                                              pool=self.memory_pool, start_receiver=replicas == 1)
+                        if replicas > 1:
+                            self._unstarted_tail = self.stage.tail_updates
+            except Exception:
+                self.close(shutdown_worker=False)
+                raise
+        if limits is not None:
+            for channel in self.channels.values():
+                channel.dictionary.max_bytes = limits.dictionary_bytes
+
+    def _prepare_local(self, worker, config):
         if config.update_location == "tail":
             if config.memory_limits is not None and not isinstance(config.memory_limits, DeviceMemoryLimits):
                 raise ValueError("Tail update supports count or shared device-pool accounting")
@@ -71,20 +134,26 @@ class H3Runtime:
                         f"Byte policy requires {required} free bytes including workspace/headroom; "
                         f"only {free + reclaimable} available on rank {self.rank}"
                     )
-            errors = [None] * self.topology.world_size
-            error = "; ".join(local_errors) or None
-            dist.all_gather_object(errors, error, group=self.stage.group.cpu_group)
-            if any(errors):
-                raise ValueError("; ".join(e for e in errors if e))
-            if isinstance(limits, DeviceMemoryLimits):
-                try:
-                    self.memory_pool = DeviceMemoryPool(self.pipeline.device, limits)
-                    error = None
-                except Exception as exc:
-                    error = str(exc)
+            def agree(error):
+                if getattr(worker, "monowire_replica_world", None) is not None:
+                    # The outer startup guard covers every worker, including
+                    # ranks that failed before reaching this validation.
+                    if error:
+                        raise ValueError(error)
+                    return
+                errors = [None] * self.topology.world_size
                 dist.all_gather_object(errors, error, group=self.stage.group.cpu_group)
                 if any(errors):
                     raise ValueError("; ".join(e for e in errors if e))
+
+            agree("; ".join(local_errors))
+            if isinstance(limits, DeviceMemoryLimits):
+                error = None
+                try:
+                    self.memory_pool = DeviceMemoryPool(self.pipeline.device, limits)
+                except Exception as exc:
+                    error = str(exc)
+                agree(error)
                 self.pipeline.monowire_memory_pool = self.memory_pool
                 self.topology = replace(self.topology, buffer_bytes=None)
             else:
@@ -92,36 +161,6 @@ class H3Runtime:
             self.stage.transformer.topology = self.topology
             self.pipeline.monowire_memory_limits = limits
         self.ingress_replicas = self.topology.ingress_replicas
-        self.channels = (
-            channels
-            if channels is not None
-            else create_channels(
-                self.topology,
-                self.pipeline.device,
-                async_transport=config.async_transport,
-                memory_pool=self.memory_pool,
-            )
-        )
-        self.on_stage_event = None
-        self.state_channels = None
-        self.state_link = None
-        if config.update_location == "tail":
-            from .tail import TailIngress, TailUpdates, create_state_channels
-
-            self.state_channels = create_state_channels(
-                self.topology, self.pipeline.device, config, pool=self.memory_pool)
-            last = self.topology.world_size - 1
-            if self.rank == 0:
-                self.state_link = TailIngress(self.state_channels[0, last], config, self.pipeline.device)
-                self.stage.state_link = self.state_link
-                self.pipeline.monowire_state_link = self.state_link
-            elif self.rank == last:
-                self.stage.tail_updates = TailUpdates(self.stage.transformer,
-                                                      self.state_channels[0, last], config,
-                                                      pool=self.memory_pool)
-        if limits is not None:
-            for channel in self.channels.values():
-                channel.dictionary.max_bytes = limits.dictionary_bytes
 
     @contextmanager
     def context(self):
@@ -145,6 +184,9 @@ class H3Runtime:
         return PipelineExecutor(self.stage, self.topology, self.channels)
 
     def serve(self):
+        if self._unstarted_tail is not None:
+            self._unstarted_tail.receiver.start()
+            self._unstarted_tail = None
         serve_stage(
             self.stage,
             self.topology,
@@ -163,6 +205,9 @@ class H3Runtime:
             except Exception as error:
                 errors.append(error)
 
+        if self._unstarted_tail is not None:
+            attempt(self._unstarted_tail.close)
+            self._unstarted_tail = None
         if self.state_link is not None:
             attempt(self.state_link.close)
             self.state_link = None

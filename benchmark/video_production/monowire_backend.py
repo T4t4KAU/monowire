@@ -13,7 +13,7 @@ def run(rows, options, observer):
     from monowire import CacheConfig, ContinuousConfig, PipelineTopology
     from monowire.continuous_engine import ContinuousEngine
     from monowire.models.h3.phased import PhasedH3Engine
-    from monowire.models.h3.runtime import H3Runtime
+    from monowire.models.h3.runtime import H3Runtime, dit_startup
     from monowire.models.h3.validation import validate_runtime
 
     validate_runtime(options.world_size)
@@ -101,18 +101,20 @@ def run(rows, options, observer):
             from vllm.config import LoadConfig
             from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 
-            loader = DiffusersPipelineLoader(LoadConfig(), od_config=self.worker.od_config)
             runtime = engine = None
             try:
                 with observer.span("load/dit", category="load"):
-                    self.worker.model_runner.pipeline = loader.load_model(
-                        load_device="cpu", device=self.worker.device
-                    )
+                    with dit_startup(self.worker, "model loading"):
+                        loader = DiffusersPipelineLoader(LoadConfig(), od_config=self.worker.od_config)
+                        self.worker.model_runner.pipeline = loader.load_model(
+                            load_device="cpu", device=self.worker.device
+                        )
                     runtime = H3Runtime(self.worker, self.config)
-                    if getattr(options, "warmup_updates", False):
-                        from .update_warmup import warmup_updates
+                    with dit_startup(self.worker, "kernel warmup"):
+                        if getattr(options, "warmup_updates", False):
+                            from .update_warmup import warmup_updates
 
-                        warmup_updates(runtime, rows, observer)
+                            warmup_updates(runtime, rows, observer)
                 observer.storage(
                     "dit_weights",
                     roots_factory=lambda: dict(weights=list(runtime.pipeline.transformer.parameters()),
@@ -148,7 +150,7 @@ def run(rows, options, observer):
                 runtime.on_stage_event = lambda event: observer.emit("monowire_stage", values=event)
 
                 async def source():
-                    for index, prompt in enumerate(encoded or []):
+                    async for index, prompt in self._dit_inputs(encoded):
                         yield str(index), prompt, sampling_for(rows[index])
 
                 async def collect():
@@ -156,7 +158,10 @@ def run(rows, options, observer):
                     async for output in engine.stream(source()):
                         if output.error is not None:
                             raise RuntimeError(f"Request {output.request_id}: {output.error}")
-                        outputs.append(output)
+                        if self._replica_call is None:
+                            outputs.append(output)
+                        else:
+                            await self._publish_replica_output(output)
                         if observer.diagnostic:
                             scheduler = engine._scheduler
                             observer.storage(
@@ -218,7 +223,8 @@ def run(rows, options, observer):
         topology=PipelineTopology(tuple(options.layers), receive_prefetch=options.receive_prefetch),
         encoder_stage_layers=None,
         trust_remote_code=True,
-        phase_parallel={"decoder": {"mode": "dp", "ranks": "all"}},
+        phase_parallel={"encoder": {"mode": "pp", "ranks": "all", "replicas": getattr(options, "encoder_replicas", 1)},
+                        "denoiser": {"mode": "pp", "ranks": "all", "replicas": getattr(options, "dit_replicas", 1)}, "decoder": {"mode": "dp", "ranks": "all"}},
     )
     engine.on_event = lambda event: observer.emit("phase_summary", values=event)
     try:
@@ -230,7 +236,7 @@ def run(rows, options, observer):
         return dict(
             phase_events=engine.phase_events,
             completed=len(results),
-            architecture="job-level phased encoder PP / DiT PP / decoder request DP",
+            architecture=f"encoder DP{engine.phase_parallel.encoder.replicas} × PP{engine.phase_parallel.encoder.pp_size} / DiT DP{engine.phase_parallel.denoiser.replicas} × PP{engine.phase_parallel.denoiser.pp_size} / decoder request DP",
         )
     finally:
         engine.close()

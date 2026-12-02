@@ -492,31 +492,34 @@ class TensorChannel:
         dist.send_object_list([None], dst=self.destination, group=self.cpu_group)
 
 
-def create_channels(topology, device, *, async_transport=True, memory_pool=None):
+def create_channels(topology, device, *, async_transport=True, memory_pool=None, replicas=1):
     """All world ranks must create the directed edge groups in this order."""
     result = {}
     rank = dist.get_rank()
-    for source, destination in topology.edges:
-        members = sorted((source, destination))
-        cpu = dist.new_group(members, backend="gloo", timeout=CHANNEL_TIMEOUT)
-        gpu = (
-            dist.new_group(members, backend="nccl", timeout=CHANNEL_TIMEOUT)
-            if torch.device(device).type == "cuda"
-            else None
-        )
-        if rank in members:
-            result[source, destination] = TensorChannel(
-                source,
-                destination,
-                cpu,
-                gpu,
-                device,
-                capacity=topology.buffer_size,
-                async_transport=async_transport,
-                byte_capacity=topology.buffer_bytes,
-                memory_pool=memory_pool,
-                feedback=destination < topology.ingress_replicas,
+    for replica in range(replicas):
+        offset = replica * topology.world_size if replica else 0
+        for source, destination in topology.edges:
+            src, dst = source + offset, destination + offset
+            members = sorted((src, dst))
+            cpu = dist.new_group(members, backend="gloo", timeout=CHANNEL_TIMEOUT)
+            gpu = (
+                dist.new_group(members, backend="nccl", timeout=CHANNEL_TIMEOUT)
+                if torch.device(device).type == "cuda"
+                else None
             )
+            if rank in members:
+                result[source, destination] = TensorChannel(
+                    src,
+                    dst,
+                    cpu,
+                    gpu,
+                    device,
+                    capacity=topology.buffer_size,
+                    async_transport=async_transport,
+                    byte_capacity=topology.buffer_bytes,
+                    memory_pool=memory_pool,
+                    feedback=destination < topology.ingress_replicas,
+                )
     return result
 
 

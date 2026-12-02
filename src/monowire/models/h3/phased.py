@@ -12,12 +12,13 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from ...async_utils import await_completion
 from ...cache import CacheConfig
 from ...continuous import ContinuousConfig
 from ...continuous_engine import ContinuousEngine
 from .phase_parallel import PhaseParallelConfig
 from .phase_utils import cpu_tree
-from .runtime import H3Runtime
+from .runtime import H3Runtime, dit_startup
 from .validation import validate_runtime
 
 logger = logging.getLogger("monowire")
@@ -56,8 +57,19 @@ class PhasedH3Engine:
             from ...topology import PipelineTopology
 
             topology = PipelineTopology(self.phase_parallel.denoiser.stage_layers)
-        if self.phase_parallel.denoiser.replicas > 1:
-            raise ValueError("Replicated DiT requires replica request dispatch")
+        replicas = self.phase_parallel.denoiser.replicas
+        if replicas > 1:
+            if overlap_encoder_dit or overlap_dit_decoder:
+                raise ValueError("Replicated DiT requires sequential phase loading")
+            if int(os.environ.get("LOCAL_WORLD_SIZE", str(pp_size))) != pp_size:
+                raise ValueError("Replicated DiT condition handoff requires one node")
+            active = config.max_active_requests
+            if not active or active % replicas or active // replicas < config.microbatch_size:
+                raise ValueError("Split active capacity evenly across DiT replicas")
+            config = replace(config, max_active_requests=active // replicas,
+                             state_cpu_bytes=config.state_cpu_bytes // replicas if config.state_cpu_bytes else None,
+                             state_pinned_bytes=config.state_pinned_bytes // replicas if config.state_pinned_bytes else None)
+        self._replica_call = None
         self.overlap_encoder_dit = overlap_encoder_dit
         self.overlap_dit_decoder = overlap_dit_decoder
         if getattr(config, "memory_limits", None) is not None and overlap_encoder_dit:
@@ -503,31 +515,82 @@ class PhasedH3Engine:
             "additional_information": {"encoder_output": cpu_tree(conditioning.to_omni_payload())}
         }
 
+    async def _dit_inputs(self, encoded):
+        if self._replica_call is None:
+            for index, prompt in enumerate(encoded or []):
+                yield index, prompt
+        else:
+            self._replica_slots = asyncio.Semaphore(self.config.max_active_requests)
+            while True:
+                await self._replica_slots.acquire()
+                try:
+                    item = await await_completion(asyncio.to_thread(self._replica_call, None))
+                except asyncio.CancelledError:
+                    await await_completion(asyncio.to_thread(self._replica_call.abort, "claim cancelled"))
+                    raise
+                if item is None:
+                    return
+                yield item
+
+    async def _publish_replica_output(self, output):
+        await await_completion(asyncio.to_thread(self._replica_call, output))
+        self._replica_slots.release()
+
+    def _denoise_phase(self, encoded, sampling):
+        if self.phase_parallel.denoiser.replicas == 1:
+            return self._finish_dit(lambda: self._denoise(encoded, sampling))
+        from contextlib import suppress
+
+        from .phase_completion import complete_phase
+        from .replica_dispatch import replica_dispatch
+
+        with replica_dispatch(encoded, self.cpu_group) as (send, broker):
+            self._replica_call = send
+            try:
+                def run():
+                    try:
+                        self._denoise(encoded, sampling)
+                    except BaseException as exc:
+                        with suppress(Exception):
+                            send.abort(f"{type(exc).__name__}: {exc}")
+                        raise
+                complete_phase(run, name="Replicated DiT")
+            finally:
+                self._replica_call = None
+            return self._leader(lambda: broker.results()) or []
+
     def _denoise(self, encoded, sampling, *, on_output=None):
         from vllm.config import LoadConfig
         from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 
-        loader = DiffusersPipelineLoader(LoadConfig(), od_config=self.worker.od_config)
-        runtime = engine = None
+        runtime = engine = loader = None
         try:
-            self.worker.model_runner.pipeline = loader.load_model(
-                load_device="cpu", device=self.worker.device
-            )
+            with dit_startup(self.worker, "model loading"):
+                loader = DiffusersPipelineLoader(LoadConfig(), od_config=self.worker.od_config)
+                self.worker.model_runner.pipeline = loader.load_model(
+                    load_device="cpu", device=self.worker.device
+                )
             runtime = H3Runtime(self.worker, self.config)
             engine = ContinuousEngine(
                 runtime, self.config, retire_on_final_dispatch=on_output is not None
             )
-            if on_output is None:
+            if on_output is None and self._replica_call is None:
                 return engine.generate(encoded or [], sampling)
 
             async def source():
-                for index, prompt in enumerate(encoded or []):
+                async for index, prompt in self._dit_inputs(encoded):
                     yield str(index), prompt, sampling
 
             async def collect():
+                outputs = []
                 async for output in engine.stream(source()):
-                    on_output(output)
-                return []
+                    if self._replica_call is not None:
+                        await self._publish_replica_output(output)
+                    elif on_output is None:
+                        outputs.append(output)
+                    else:
+                        on_output(output)
+                return outputs
 
             return asyncio.run(collect())
         finally:
@@ -621,7 +684,9 @@ class PhasedH3Engine:
             async def collect():
                 outputs = []
                 async for output in engine.stream(requests()):
-                    if on_output is None:
+                    if self._replica_call is not None:
+                        await self._publish_replica_output(output)
+                    elif on_output is None:
                         outputs.append(output)
                     else:
                         on_output(output)
@@ -877,6 +942,8 @@ class PhasedH3Engine:
                 self.config = replace(self.config, update_location="ingress", update_kernel="reference")
                 self._mark("update_fallback", requested_location="tail", effective_location="ingress",
                            reason="native_request_mode")
+            if self.phase_parallel.denoiser.replicas > 1 and self._request_mode(sampling_params):
+                raise ValueError("Replicated DiT requires single-pass denoising")
             self._make_worker()
             self._mark("phase_parallel", configuration=asdict(self.phase_parallel))
             # H3Runtime's context only needs the worker; no DiT is constructed here.
@@ -917,7 +984,7 @@ class PhasedH3Engine:
                         sampling_params,
                     )
                 outputs = self._phase(
-                    "dit", lambda: self._finish_dit(lambda: self._denoise(encoded, sampling_params))
+                    "dit", lambda: self._denoise_phase(encoded, sampling_params)
                 )
                 encoded = None
                 return (
