@@ -27,11 +27,11 @@ class OmniBaselineTests(unittest.TestCase):
             if batch == 4:
                 flags = ["--omni-batch=4"]
             with self.subTest(batch=batch):
-                self.check_plan(self.ada, flags, batch, "text-encoder")
+                self.check_plan(self.ada, flags, batch, "none")
 
     def test_6000ada_invalid_options(self):
         for flag in ("--omni-batch=5", "--omni-batch", "--no-omni-cpu-offload",
-                     "--omni-offload-policy=legacy"):
+                     "--omni-cpu-offload", "--omni-offload-policy=legacy"):
             with self.subTest(flag=flag):
                 result = subprocess.run([self.ada, flag], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 2)
@@ -51,7 +51,7 @@ class OmniBaselineTests(unittest.TestCase):
         self.assertEqual((a.backend, a.world_size, a.tp, a.sp, a.omni_batch,
                           a.text_encoder_tp, a.vae_patch_parallel, a.vae_use_tiling,
                           a.omni_cpu_offload, a.omni_offload_policy),
-                         ("omni", 8, 4, 2, batch, 8, 8, True, True, policy))
+                         ("omni", 8, 4, 2, batch, 8, 8, True, policy != "none", policy))
 
     def test_conflicting_options(self):
         for flag in (["--no-omni-cpu-offload"], ["--omni-batch", "4"],

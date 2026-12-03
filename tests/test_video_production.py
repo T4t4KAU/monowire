@@ -194,8 +194,8 @@ class NativeBackendContract(unittest.TestCase):
     def test_native_adapter_preserves_sampling_releases_state_and_handles_meta_outputs(self):
         from benchmark.video_production.omni_backend import run
 
-        for owner in (True, False):
-            with self.subTest(owner=owner), tempfile.TemporaryDirectory() as directory:
+        for owner, policy in ((True, "text-encoder"), (False, "legacy"), (True, "none")):
+            with self.subTest(owner=owner, policy=policy), tempfile.TemporaryDirectory() as directory:
                 rows = [
                     dict(
                         id="r0",
@@ -288,9 +288,9 @@ class NativeBackendContract(unittest.TestCase):
                             kwargs["od_config"].parallel_config.vae_patch_parallel_size, 8
                         )
                         self_test.assertTrue(kwargs["od_config"].vae_use_tiling)
-                        self_test.assertEqual(kwargs["od_config"].enable_cpu_offload, not owner)
+                        self_test.assertEqual(kwargs["od_config"].enable_cpu_offload, policy == "legacy")
                         self_test.assertEqual(kwargs["od_config"].diffusion_offload_config,
-                                              {"mode": "module", "components": ["text_encoder"]} if owner else None)
+                                              {"mode": "module", "components": ["text_encoder"]} if policy == "text-encoder" else None)
                         self.vllm_config = object()
                         self.model_runner = SimpleNamespace(pipeline=Pipeline(), state_cache={})
                         self.model_runner.release_step_requests = self.release
@@ -357,8 +357,8 @@ class NativeBackendContract(unittest.TestCase):
                     vae_patch_parallel=8,
                     vae_use_tiling=True,
                     omni_batch=2,
-                    omni_cpu_offload=True,
-                    omni_offload_policy="text-encoder" if owner else "legacy",
+                    omni_cpu_offload=policy != "none",
+                    omni_offload_policy=policy,
                 )
                 try:
                     with (

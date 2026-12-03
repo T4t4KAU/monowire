@@ -57,7 +57,7 @@ def run(rows, options, observer):
             raise RuntimeError("Baseline accidentally loaded the MonoWire plugin")
         observer.emit("native_pipeline", module=type(pipeline).__module__,
                       offload_policy=offload or ("legacy" if options.omni_cpu_offload else "none"))
-        verify_residency = os.environ.get("MONOWIRE_VERIFY_OMNI_RESIDENCY") == "1" and selective
+        verify_residency = os.environ.get("MONOWIRE_VERIFY_OMNI_RESIDENCY") == "1" and (selective or not options.omni_cpu_offload)
         def model_storage():
             return dict(weights=list(pipeline.parameters()), buffers=list(pipeline.buffers()))
 
@@ -83,7 +83,10 @@ def run(rows, options, observer):
                     raise RuntimeError(result.error)
                 if verify_residency:
                     placement = {}
-                    for name in ("transformer", "video_vae", "audio_vae"):
+                    resident = ("transformer", "video_vae", "audio_vae")
+                    if not options.omni_cpu_offload:
+                        resident += ("text_encoder",)
+                    for name in resident:
                         sizes = {}
                         for param in getattr(pipeline, name).parameters():
                             dev = param.device.type

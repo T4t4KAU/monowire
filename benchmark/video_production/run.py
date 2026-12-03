@@ -285,6 +285,7 @@ def main():
             }
             case.update(
                 backend=backend,
+                omni_offload_policy=args.omni_offload_policy if args.omni_cpu_offload else "none",
                 workload=str(output / "workload.json"),
                 model=str(args.model.resolve()),
                 diagnostic=args.diagnostic or args.profiler != "none",

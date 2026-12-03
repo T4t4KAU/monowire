@@ -26,14 +26,14 @@ fixed=(
   --backend omni --world-size 8 --omni-batch "$batch"
   --tp 4 --sp 2 --text-encoder-tp 8
   --vae-patch-parallel 8 --vae-use-tiling
-  --omni-cpu-offload --omni-offload-policy text-encoder
+  --no-omni-cpu-offload
 )
 
 # Reject overrides, including --option=value and negated boolean flags.
 for arg in "$@"; do
   key=${arg%%=*}
   [[ $key == --* ]] || continue
-  for opt in "${fixed[@]}" --no-vae-use-tiling --no-omni-cpu-offload; do
+  for opt in "${fixed[@]}" --no-vae-use-tiling --omni-cpu-offload --omni-offload-policy; do
     if [[ $opt == "$key"* ]]; then
       printf 'Option %s is fixed by this benchmark.\n' "$key" >&2
       exit 2
