@@ -3,6 +3,8 @@
 import hashlib
 import json
 import random
+import os
+from pathlib import Path
 from collections import Counter
 
 TEMPLATES = (
@@ -118,7 +120,7 @@ def build_workload(
 
 
 def validate_workload(workload):
-    if workload.get("schema") != 1 or workload.get("image_recipe") != "rgb-gradients-checker-v1":
+    if workload.get("schema") != 1 or workload.get("image_recipe") not in ("rgb-gradients-checker-v1", "reference-png-v1"):
         raise ValueError("Unsupported workload schema/image recipe")
     requests = workload["requests"]
     if not requests or len({r["id"] for r in requests}) != len(requests):
@@ -165,8 +167,15 @@ def workload_summary(workload):
 
 
 def make_image(row):
+    from PIL import Image, ImageOps
+
+    if "reference_png" in row:
+        root = Path(os.environ["MONOWIRE_IMAGE_ROOT"])
+        with Image.open(root / row["reference_png"]) as image:
+            return ImageOps.fit(image.convert("RGB"), tuple(row["image_size"]),
+                                method=Image.Resampling.LANCZOS)
+
     import numpy as np
-    from PIL import Image
 
     width, height = row["image_size"]
     index = row["image_id"]
