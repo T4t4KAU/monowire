@@ -125,6 +125,23 @@ class MonoWireH3Pipeline(MiniMaxH3Pipeline):
             return conditioning
         return MiniMaxH3Pipeline._extract_encoder_conditioning(prompt)
 
+    def _prepare_request_inputs(self, prompt, sampling, **kwargs):
+        context = super()._prepare_request_inputs(prompt, sampling, **kwargs)
+        window = prompt.get("monowire_window") if isinstance(prompt, Mapping) else None
+        if window is not None:
+            from .graph_worker import bind_window
+
+            bind_window(context, window)
+        return context
+
+    @staticmethod
+    def _denoise_kwargs(context):
+        args = MiniMaxH3Pipeline._denoise_kwargs(context)
+        if "media_time_origin" in context:
+            args.update(media_time_origin=context["media_time_origin"],
+                        temporal_offset=context["temporal_offset"])
+        return args
+
     def __init__(self, *, od_config, prefix=""):
         parallel = od_config.parallel_config
         if not od_config.enforce_eager:

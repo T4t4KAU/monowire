@@ -80,6 +80,36 @@ def plan_continuation_windows(total_frames: int, window_frames: int, overlap_fra
     return windows
 
 
+def bind_tail_guide(args, window, video, audio):
+    """Bind the preceding clean AV tail to a fresh window's condition rows."""
+    overlap_v = _video_t(window.overlap)
+    if video.shape[2] < overlap_v or audio.shape[-1] < window.overlap_audio_t:
+        raise ValueError("History is shorter than the requested AV overlap")
+    if tuple(video.shape[-2:]) != (args["latent_h"], args["latent_w"]):
+        raise ValueError("Continuation windows require matching latent canvases")
+    device = args.get("text_embeddings", video).device
+    guide_video = minimax_h3_patchify_video_latent(video[:, :, -overlap_v:].to(device), patch_size=(1, 2, 2))
+    guide_audio = minimax_h3_pack_audio_latent(audio[..., -window.overlap_audio_t :].to(device))
+    for name, guide in (("visual_condition", guide_video), ("audio_condition", guide_audio)):
+        existing = args.get(name)
+        args[name] = guide if existing is None else torch.cat((existing, guide), dim=0)
+    args["visual_condition_shapes"] = [
+        *(args.get("visual_condition_shapes") or []),
+        (overlap_v, args["latent_h"], args["latent_w"]),
+    ]
+    args["audio_condition_lengths"] = [*(args.get("audio_condition_lengths") or []), window.overlap_audio_t]
+    args["ref_blocks"] = [
+        *(args.get("ref_blocks") or []),
+        {
+            "kind": "latent_guide",
+            "latent_t": overlap_v,
+            "latent_h": args["latent_h"],
+            "latent_w": args["latent_w"],
+            "ref_audio_t": window.overlap_audio_t,
+        },
+    ]
+
+
 def diffuse_continuation(
     diffuse: Callable[..., tuple[torch.Tensor, torch.Tensor]],
     kwargs: dict[str, Any],
@@ -122,26 +152,7 @@ def diffuse_continuation(
             args["locked_audio_rows"] = source[:, window.audio_start : window.audio_end].reshape(-1, 32)
         overlap_v = _video_t(window.overlap) if window.overlap else 0
         if video is not None and audio is not None:
-            guide_video = minimax_h3_patchify_video_latent(video[:, :, -overlap_v:], patch_size=(1, 2, 2))
-            guide_audio = minimax_h3_pack_audio_latent(audio[..., -window.overlap_audio_t :])
-            for name, guide in (("visual_condition", guide_video), ("audio_condition", guide_audio)):
-                existing = kwargs.get(name)
-                args[name] = guide if existing is None else torch.cat((existing, guide), dim=0)
-            args["visual_condition_shapes"] = [
-                *(kwargs.get("visual_condition_shapes") or []),
-                (overlap_v, kwargs["latent_h"], kwargs["latent_w"]),
-            ]
-            args["audio_condition_lengths"] = [*(kwargs.get("audio_condition_lengths") or []), window.overlap_audio_t]
-            args["ref_blocks"] = [
-                *(kwargs.get("ref_blocks") or []),
-                {
-                    "kind": "latent_guide",
-                    "latent_t": overlap_v,
-                    "latent_h": kwargs["latent_h"],
-                    "latent_w": kwargs["latent_w"],
-                    "ref_audio_t": window.overlap_audio_t,
-                },
-            ]
+            bind_tail_guide(args, window, video, audio)
         logger.info(
             "MiniMax H3 continuation window %d/%d: frames [%d, %d), hidden overlap %d, temporal offset %.6f",
             index + 1,

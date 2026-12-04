@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -209,6 +210,24 @@ class PhasedH3Engine:
                     self.encoder_cpu_group, self.encoder_device_group = cpu, device
                     self._encoder_groups.extend((device, cpu))
 
+    @contextmanager
+    def _encoder_session(self):
+        """Keep lazily loaded components on this rank until the encoder pass ends."""
+        self._encoder_components = {}
+        try:
+            yield
+        finally:
+            del self._encoder_components
+            gc.collect()
+
+    def _encoder_component(self, name, load):
+        components = getattr(self, "_encoder_components", None)
+        if components is None:
+            return load()
+        if name not in components:
+            components[name] = load()
+        return components[name]
+
     def _prepare(self, prompts, sampling):
         from transformers import Qwen2TokenizerFast, Qwen3VLProcessor
         from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
@@ -236,11 +255,15 @@ class PhasedH3Engine:
         if extra.get("latent_upscale") and not self.additional_config.get("latent_upscaler_path"):
             raise ValueError("latent_upscale requires additional_config['latent_upscaler_path']")
         self._window_slices = []
-        tokenizer = Qwen2TokenizerFast.from_pretrained(
-            self.model, subfolder="tokenizer", local_files_only=True
+        tokenizer = self._encoder_component(
+            "tokenizer", lambda: Qwen2TokenizerFast.from_pretrained(
+                self.model, subfolder="tokenizer", local_files_only=True
+            ),
         )
-        processor = Qwen3VLProcessor.from_pretrained(
-            self.model, subfolder="processor", local_files_only=True
+        processor = self._encoder_component(
+            "processor", lambda: Qwen3VLProcessor.from_pretrained(
+                self.model, subfolder="processor", local_files_only=True
+            ),
         )
         prepared, inputs, tags = [], [], []
         for prompt in prompts:
@@ -402,47 +425,44 @@ class PhasedH3Engine:
         )
         return result[encoder.ranks[0]] if self.is_ingress else None
 
-    def _encode_text_local(self, inputs, lengths, *, on_output=None, on_ready=None):
+    def _load_text_stage(self):
         from transformers import Qwen3VLConfig
 
-        from .encoder_pp import QwenPPEncoder, run_encoder_pipeline
+        from .encoder_pp import QwenPPEncoder
 
         path = Path(self.model) / "text_encoder"
-        stage = None
+        stage = error = None
+        try:
+            config = Qwen3VLConfig.from_pretrained(str(path), local_files_only=True)
+            stage = QwenPPEncoder(
+                config, self.encoder_stage_layers, dist.get_rank(self.encoder_device_group),
+                self.worker.device,
+            )
+            stage.load_checkpoint(path)
+        except Exception as exc:
+            error = f"rank {self.rank}: {type(exc).__name__}: {exc}"
+        errors = [None] * dist.get_world_size(self.encoder_cpu_group)
+        dist.all_gather_object(errors, error, group=self.encoder_cpu_group)
+        if any(errors):
+            del stage
+            raise RuntimeError("Qwen load failed: " + "; ".join(e for e in errors if e))
+        return stage
+
+    def _encode_text_local(self, inputs, lengths, *, on_output=None, on_ready=None):
+        from .encoder_pp import run_encoder_pipeline
 
         def ready():
             if on_ready is not None:
                 on_ready()
             self._mark("qwen_compute_start")
 
+        stage = self._encoder_component("qwen", self._load_text_stage)
         try:
-            error = None
-            try:
-                config = Qwen3VLConfig.from_pretrained(str(path), local_files_only=True)
-                stage = QwenPPEncoder(
-                    config,
-                    self.encoder_stage_layers,
-                    dist.get_rank(self.encoder_device_group),
-                    self.worker.device,
-                )
-                stage.load_checkpoint(path)
-            except Exception as exc:
-                error = f"rank {self.rank}: {type(exc).__name__}: {exc}"
-            errors = [None] * dist.get_world_size(self.encoder_cpu_group)
-            dist.all_gather_object(errors, error, group=self.encoder_cpu_group)
-            if any(errors):
-                raise RuntimeError("Qwen load failed: " + "; ".join(e for e in errors if e))
             return run_encoder_pipeline(
-                stage,
-                inputs,
-                lengths,
-                self.encoder_device_group,
-                self.encoder_cpu_group,
-                on_output=on_output,
-                on_ready=ready,
+                stage, inputs, lengths, self.encoder_device_group, self.encoder_cpu_group,
+                on_output=on_output, on_ready=ready,
             )
         finally:
-            # Frozen weights are discarded, never copied back to the host.
             del stage
 
     def _encode_media(self, prepared, hidden=None, tags=None):
@@ -462,11 +482,12 @@ class PhasedH3Engine:
                 or any(guide.frames is not None for guide in item.media.timeline_guides)
                 for item in prepared
             ):
-                video_vae = MiniMaxH3VideoVAE(
-                    str(Path(self.model) / "video_vae"),
-                    device=self.worker.device,
-                    encode_only=True,
-                    trust_remote_code=self.trust_remote_code,
+                video_vae = self._encoder_component(
+                    "video_vae",
+                    lambda: MiniMaxH3VideoVAE(
+                        str(Path(self.model) / "video_vae"), device=self.worker.device,
+                        encode_only=True, trust_remote_code=self.trust_remote_code,
+                    ),
                 )
             if any(
                 item.media.audios
@@ -475,11 +496,12 @@ class PhasedH3Engine:
                 or any(guide.audio is not None for guide in item.media.timeline_guides)
                 for item in prepared
             ):
-                audio_vae = MiniMaxH3AudioVAE(
-                    str(Path(self.model) / "audio_vae"),
-                    device=self.worker.device,
-                    encode_only=True,
-                    trust_remote_code=self.trust_remote_code,
+                audio_vae = self._encoder_component(
+                    "audio_vae",
+                    lambda: MiniMaxH3AudioVAE(
+                        str(Path(self.model) / "audio_vae"), device=self.worker.device,
+                        encode_only=True, trust_remote_code=self.trust_remote_code,
+                    ),
                 )
             for index, item in enumerate(prepared):
                 media = encode_media(
@@ -559,7 +581,7 @@ class PhasedH3Engine:
                 self._replica_call = None
             return self._leader(lambda: broker.results()) or []
 
-    def _denoise(self, encoded, sampling, *, on_output=None):
+    def _denoise(self, encoded, sampling, *, on_output=None, graph_worker=None):
         from vllm.config import LoadConfig
         from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 
@@ -574,6 +596,8 @@ class PhasedH3Engine:
             engine = ContinuousEngine(
                 runtime, self.config, retire_on_final_dispatch=on_output is not None
             )
+            if graph_worker is not None:
+                return asyncio.run(graph_worker.run(engine, runtime))
             if on_output is None and self._replica_call is None:
                 return engine.generate(encoded or [], sampling)
 
@@ -927,6 +951,12 @@ class PhasedH3Engine:
             finally:
                 handoff.close()
 
+    def submit_graph(self, xml, *, output_dir=None, trace_nvtx=False):
+        """Execute an XML job collectively; rank zero returns the result manifest."""
+        from ...graph import submit_graph
+
+        return submit_graph(self, xml, output_dir=output_dir, trace_nvtx=trace_nvtx)
+
     def generate(self, prompts, sampling_params):
         if self.closed or self.running:
             raise RuntimeError("Phased engine must be open and idle")
@@ -996,14 +1026,18 @@ class PhasedH3Engine:
                 )
         finally:
             self.config = requested_config
-            self.running = False
-            for group in reversed(self._encoder_groups):
-                dist.destroy_process_group(group)
-            self._encoder_groups.clear()
-            if self.worker is not None:
-                self.worker.shutdown()
-                self.worker = None
-            gc.collect()
+            self._release_job()
+
+    def _release_job(self):
+        self.running = False
+        for group in reversed(self._encoder_groups):
+            dist.destroy_process_group(group)
+        self._encoder_groups.clear()
+        if self.worker is not None:
+            self.worker.shutdown()
+            self.worker = None
+        gc.collect()
+
 
     def close(self):
         if self.running:

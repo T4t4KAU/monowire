@@ -29,6 +29,7 @@ class PipelineExecutor:
 
     def __init__(self, stage: StageAdapter, topology: PipelineTopology, channels):
         self.stage, self.topology, self.channels = stage, topology, channels
+        self.batch_trace = getattr(stage, "batch_trace", None)
         self.memory_pool = next(
             (
                 c.memory_pool
@@ -231,7 +232,10 @@ class PipelineExecutor:
             raise ValueError("A physical batch must have one cache route")
         loop = asyncio.get_running_loop()
         if prepared[0].hit:
-            with torch.profiler.record_function("monowire/continuous/cache_hit"):
+            with (
+                self.batch_trace.ingress("cache_hit", prepared) if self.batch_trace else nullcontext(),
+                torch.profiler.record_function("monowire/continuous/cache_hit"),
+            ):
                 outputs = self.stage.reuse(prepared)
             if len(outputs) != len(prepared):
                 raise RuntimeError("Stage reuse changed the request count")
@@ -248,7 +252,11 @@ class PipelineExecutor:
             except Exception as error:
                 self._fail(error)
                 raise self.failure
-        with self.memory_pool.workspace() if self.memory_pool else nullcontext():
+        with (
+            self.batch_trace.ingress("ingress_compute", prepared, tickets)
+            if self.batch_trace else nullcontext(),
+            self.memory_pool.workspace() if self.memory_pool else nullcontext(),
+        ):
             items = self.stage.export_requests(prepared)
         if len(items) != len(prepared):
             raise RuntimeError("Stage export changed the request count")
@@ -408,6 +416,9 @@ def serve_stage(
 class _StageService:
     """Own one suffix actor's receive credits, batching and I/O worker lifetime."""
 
+    batch_trace = None
+    _tail_wait_span = None
+    _tail_wait_reason = None
     tail_updates = None
     tail_pending = ()
 
@@ -415,6 +426,7 @@ class _StageService:
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("Downstream batch size must be a positive integer")
         self.stage = stage
+        self.batch_trace = getattr(stage, "batch_trace", None)
         self.topology = topology
         self.memory_pool = next(
             (
@@ -500,15 +512,16 @@ class _StageService:
 
     def _receive(self, *, block=True):
         """Handle control messages; retain entrance packets until they are consumed."""
-        while True:
-            for sender in self.senders.values():
-                sender.check()
-            try:
-                received = self.incoming.get(timeout=0.1) if block else self.incoming.get_nowait()
-                break
-            except queue.Empty:
-                if not block:
-                    raise
+        with self.batch_trace.span("wait_input") if self.batch_trace and block else nullcontext():
+            while True:
+                for sender in self.senders.values():
+                    sender.check()
+                try:
+                    received = self.incoming.get(timeout=0.1) if block else self.incoming.get_nowait()
+                    break
+                except queue.Empty:
+                    if not block:
+                        raise
         try:
             message = received.message
             if "failure" in message:
@@ -555,20 +568,36 @@ class _StageService:
             return None
         return self._pack_pending_batch()
 
+    def _set_tail_wait(self, reason):
+        """Keep one host/NVTX interval across successive polls for the same resource."""
+        if self.batch_trace is None or reason == self._tail_wait_reason:
+            return
+        if self._tail_wait_span is not None:
+            self._tail_wait_span.__exit__(None, None, None)
+            self._tail_wait_span = None
+        self._tail_wait_reason = reason
+        if reason is not None:
+            self._tail_wait_span = self.batch_trace.span("wait_input", reason=reason)
+            self._tail_wait_span.__enter__()
+
     def _next_tail_batch(self):
         for sender in self.senders.values():
             sender.check()
         if not self.tail_updates.can_accept():
+            self._set_tail_wait("tail_capacity")
             time.sleep(0.001)
             return None
         # Keep receive credits until both hidden and request state are ready.
         # Never insert a missing request's dependency ahead of unrelated work.
         if len(self.tail_pending) < self.topology.receive_prefetch:
+            if self.batch_trace and not self.tail_pending and self.incoming.empty():
+                self._set_tail_wait("forward_input")
             try:
                 received = self.incoming.get(timeout=0.001 if not self.tail_pending else 0)
             except queue.Empty:
                 received = None
             if received is not None:
+                self._set_tail_wait(None)
                 message = received.message
                 if "failure" in message:
                     received.release()
@@ -578,13 +607,17 @@ class _StageService:
                     received.release()
                 else:
                     self.tail_pending.append(received)
+        wait_reason = "activation_transfer"
         for received in self.tail_pending:
             message = received.message
             # PP2 still receives the ingress item form; pack it on this actor.
             identity = (message["items"][0]["state_route"] if self.rank == self.first_rank
                         else message["state_routes"][0])
-            if ((received.ready is None or received.ready.query())
-                    and self.tail_updates.ready(tuple(identity))):
+            if received.ready is not None and not received.ready.query():
+                continue
+            wait_reason = "request_state"
+            if self.tail_updates.ready(tuple(identity)):
+                self._set_tail_wait(None)
                 self.tail_pending.remove(received)
                 if received.ready is not None:
                     received.ready.wait()
@@ -597,6 +630,7 @@ class _StageService:
                 received.release()
                 return message
         if self.tail_pending:
+            self._set_tail_wait(wait_reason)
             time.sleep(0.001)
         return None
 
@@ -686,7 +720,10 @@ class _StageService:
         try:
             if not envelope.get("error"):
                 try:
-                    with self.memory_pool.workspace() if self.memory_pool else nullcontext():
+                    with (
+                        self.batch_trace.suffix(routes) if self.batch_trace else nullcontext(),
+                        self.memory_pool.workspace() if self.memory_pool else nullcontext(),
+                    ):
                         self.stage.compute(packet)
                 except Exception as error:
                     envelope["error"] = f"Pipeline stage {self.rank}: {error}"
@@ -740,6 +777,7 @@ class _StageService:
                 logging.getLogger("monowire").exception("Failed to notify downstream peer")
 
     def _close(self):
+        self._set_tail_wait(None)
         self.draining.set()
         while self.tail_pending:
             packet = self.tail_pending.popleft()

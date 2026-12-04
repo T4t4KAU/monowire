@@ -86,7 +86,12 @@ class Handler(socketserver.StreamRequestHandler):
         try:
             owner, op, value = pickle.load(self.rfile)
             context = f"rank {owner} {op}"
-            result = broker.dispatch(owner, op, value)
+            timed_claim = getattr(broker, "claim_with_timeout", None)
+            if op == "claim" and timed_claim is not None:
+                # Leave time for the client to receive the reply and acknowledge it.
+                result = timed_claim(owner, min(1.0, self.timeout / 2))
+            else:
+                result = broker.dispatch(owner, op, value)
             if op == "claim" and result is not None:
                 index = result[0]
                 context = f"rank {owner} claiming request {index}"
@@ -143,7 +148,7 @@ class ReplicaClient:
 
 
 @contextmanager
-def replica_dispatch(encoded, group):
+def replica_dispatch(encoded, group, *, broker_factory=RequestBroker):
     with ExitStack() as stack:
         address = [None, None, None]
         broker = None
@@ -155,9 +160,13 @@ def replica_dispatch(encoded, group):
                 address[2] = timeout
                 directory = stack.enter_context(tempfile.TemporaryDirectory())
                 address[0] = str(Path(directory) / "conditions.sock")
-                broker = RequestBroker(encoded)
+                broker = broker_factory(encoded)
+                server_type = (
+                    socketserver.UnixStreamServer if broker_factory is RequestBroker
+                    else socketserver.ThreadingUnixStreamServer
+                )
                 stack.callback(broker.close)
-                server = stack.enter_context(socketserver.UnixStreamServer(address[0], Handler))
+                server = stack.enter_context(server_type(address[0], Handler))
                 server.broker = broker
                 server.io_timeout = timeout
                 thread = threading.Thread(target=server.serve_forever, daemon=True)

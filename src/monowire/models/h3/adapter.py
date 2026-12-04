@@ -54,6 +54,7 @@ class _StateAdmissionPending(BufferError):
 class H3RequestAdapter:
     """Own native request state only at ingress; reuse upstream Euler and VAE."""
 
+    batch_trace = None
     memory_pool = None
     state_link = None
 
@@ -643,7 +644,11 @@ class H3RequestAdapter:
             )
 
     def prepare_batch(self, prepared):
-        with self.memory_pool.workspace() if self.memory_pool else nullcontext():
+        trace = self.batch_trace
+        with (
+            trace.ingress("prefix_compute", prepared) if trace else nullcontext(),
+            self.memory_pool.workspace() if self.memory_pool else nullcontext(),
+        ):
             return prepare_transformer_batch(
                 [self._prepare_step(item.payload) for item in prepared]
             )

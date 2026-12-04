@@ -268,6 +268,8 @@ class ReceivedMessage:
 class TensorChannel:
     """One directed edge with bounded, asynchronous CUDA transfers."""
 
+    transfer_span = None
+
     def __init__(
         self,
         source,
@@ -367,8 +369,9 @@ class TensorChannel:
             if ready is not None:
                 self.stream.wait_event(ready)
             try:
-                buffers = [tensor.contiguous() for tensor in tensors]
-                self._transfer(buffers, dist.isend, self.destination, works)
+                with self.transfer_span("pp_send", self, message) if self.transfer_span and tensors else nullcontext():
+                    buffers = [tensor.contiguous() for tensor in tensors]
+                    self._transfer(buffers, dist.isend, self.destination, works)
             finally:
                 done = ready_event(self.device)
                 if lease is not None:
@@ -466,9 +469,10 @@ class TensorChannel:
                     self.dictionary,
                     buffers if self.memory_pool is not None else None,
                 )
-                self._transfer(
-                    [tensor for _, tensor in sorted(tensors)], dist.irecv, self.source, works
-                )
+                with self.transfer_span("pp_recv", self, message) if self.transfer_span and tensors else nullcontext():
+                    self._transfer(
+                        [tensor for _, tensor in sorted(tensors)], dist.irecv, self.source, works
+                    )
                 success = True
             finally:
                 done = ready_event(self.device)

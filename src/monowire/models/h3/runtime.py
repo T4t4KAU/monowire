@@ -178,7 +178,9 @@ class H3Runtime:
             yield
 
     def create_adapter(self):
-        return H3RequestAdapter(self.pipeline)
+        adapter = H3RequestAdapter(self.pipeline)
+        adapter.batch_trace = getattr(self.stage, "batch_trace", None)
+        return adapter
 
     def create_executor(self):
         return PipelineExecutor(self.stage, self.topology, self.channels)
