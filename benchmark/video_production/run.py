@@ -143,6 +143,7 @@ def parser():
     prepare.add_argument("--frames", nargs=3, type=int, default=[124, 175, 243])
     launch = sub.add_parser("run")
     add_update_arguments(launch)
+    launch.set_defaults(update_location=None, update_kernel=None)
     launch.add_argument("--workload", type=Path, required=True)
     launch.add_argument("--output", type=Path, required=True)
     launch.add_argument("--model", type=Path, required=True)
@@ -201,6 +202,16 @@ def parser():
 def main():
     cli = parser()
     args = cli.parse_args()
+    if args.command == "run":
+        if args.update_location is None:
+            args.update_location = "ingress" if args.backend == "omni" else "tail"
+        if args.update_kernel is None:
+            args.update_kernel = "fused" if args.update_location == "tail" else "reference"
+        if args.update_location == "tail":
+            for key, budget in (("state_gpu_bytes", 4 << 30), ("state_cpu_bytes", 32 << 30),
+                                ("state_pinned_bytes", 256 << 20)):
+                if getattr(args, key) is None:
+                    setattr(args, key, budget)
     if args.command == "prepare":
         workload = build_workload(
             images=args.images,
